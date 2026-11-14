@@ -1097,6 +1097,7 @@ dependencies = [
  "clash-verge-limiter",
  "clash-verge-logging",
  "clash-verge-media-unlock",
+ "clash-verge-nodecheck",
  "clash-verge-signal",
  "clash_verge_service_ipc",
  "dark-light",
@@ -1209,6 +1210,20 @@ dependencies = [
  "rust_iso3166",
  "serde",
  "serde_json",
+ "specta",
+ "tokio",
+]
+
+[[package]]
+name = "clash-verge-nodecheck"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
  "specta",
  "tokio",
 ]
