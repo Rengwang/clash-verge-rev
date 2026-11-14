@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{anyhow, bail, Result};
 use clash_verge_nodecheck::NodeProbe;
 use serde_yaml_ng::{Mapping, Value};
 use tauri_plugin_mihomo::models::ProxyType;
@@ -136,7 +136,13 @@ pub async fn list_nodes() -> Result<Vec<std::string::String>> {
         .filter(|proxy| {
             !matches!(
                 proxy.proxy_type,
-                ProxyType::Direct | ProxyType::Reject | ProxyType::RejectDrop
+                ProxyType::Direct
+                    | ProxyType::Reject
+                    | ProxyType::RejectDrop
+                    | ProxyType::Compatible
+                    | ProxyType::Pass
+                    | ProxyType::PassRule
+                    | ProxyType::Dns
             )
         })
         .filter(|proxy| !proxy.name.is_empty())
