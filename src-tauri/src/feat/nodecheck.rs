@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use clash_verge_nodecheck::NodeProbe;
 use serde_yaml_ng::{Mapping, Value};
 use tauri_plugin_mihomo::models::ProxyType;
