@@ -1,0 +1,451 @@
+import {
+  CheckCircleOutlined,
+  ErrorOutlined,
+  ExpandMore,
+  HelpOutlined,
+  PlayArrowRounded,
+  SaveOutlined,
+  ScienceOutlined,
+  SearchRounded,
+} from '@mui/icons-material'
+import {
+  Accordion,
+  AccordionDetails,
+  AccordionSummary,
+  Box,
+  Button,
+  Chip,
+  CircularProgress,
+  Divider,
+  FormControlLabel,
+  LinearProgress,
+  MenuItem,
+  Switch,
+  TextField,
+  Tooltip,
+  Typography,
+} from '@mui/material'
+import { useMemo, useState } from 'react'
+
+import { BasePage } from '@/components/base'
+import {
+  applyPureGroup,
+  getNodecheckNodes,
+  scanNodeHealth,
+  type NodeProbe,
+  type ProbeStatus,
+} from '@/services/cmds'
+import { showNotice } from '@/services/notice-service'
+
+type Tier = 'ok' | 'warn' | 'bad'
+
+const statusTier = (status?: ProbeStatus): Tier => {
+  switch (status) {
+    case 'GOOGLE_OK':
+    case 'GITHUB_OK':
+      return 'ok'
+    case 'HK_REDIRECT':
+    case 'CN_REDIRECT':
+    case 'CAPTCHA_OR_RATE_LIMIT':
+    case 'BLOCKED':
+    case 'CONSENT':
+    case 'LOGIN':
+    case 'JS_REQUIRED':
+    case 'REGIONAL_DOMAIN':
+    case 'UNEXPECTED_REDIRECT':
+      return 'warn'
+    default:
+      return 'bad'
+  }
+}
+
+const chipColor = (tier: Tier) =>
+  tier === 'ok' ? 'success' : tier === 'warn' ? 'warning' : 'error'
+
+const fmtMs = (value?: number | null) =>
+  value === null || value === undefined ? '—' : `${Math.round(value)}ms`
+
+const NodeCheckPage = () => {
+  const [nodes, setNodes] = useState<string[]>([])
+  const [probes, setProbes] = useState<Record<string, NodeProbe>>({})
+  const [running, setRunning] = useState(false)
+  const [done, setDone] = useState(0)
+  const [total, setTotal] = useState(0)
+  const [filter, setFilter] = useState('')
+  const [timeoutMs, setTimeoutMs] = useState(8000)
+  const [withExitIp, setWithExitIp] = useState(true)
+  const [applying, setApplying] = useState(false)
+  const [loading, setLoading] = useState(false)
+
+  const loadNodes = async () => {
+    setLoading(true)
+    try {
+      const list = await getNodecheckNodes()
+      setNodes(list)
+      showNotice.success(`读取到 ${list.length} 个节点`)
+    } catch (error: any) {
+      showNotice.error('读取节点失败', error)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const visible = useMemo(() => {
+    const keyword = filter.trim().toLowerCase()
+    const matches = keyword
+      ? nodes.filter((node) => node.toLowerCase().includes(keyword))
+      : nodes
+    const known = matches.filter((node) => probes[node])
+    known.sort((left, right) => {
+      const a = probes[left]
+      const b = probes[right]
+      if (a.candidate !== b.candidate) return a.candidate ? -1 : 1
+      const keyA = a.rankKeyMs ?? Number.MAX_SAFE_INTEGER
+      const keyB = b.rankKeyMs ?? Number.MAX_SAFE_INTEGER
+      if (keyA !== keyB) return keyA - keyB
+      return left.localeCompare(right)
+    })
+    const pending = matches.filter((node) => !probes[node])
+    return [...known, ...pending]
+  }, [nodes, probes, filter])
+
+  const candidates = useMemo(
+    () =>
+      Object.values(probes)
+        .filter((probe) => probe.candidate)
+        .sort(
+          (a, b) =>
+            (a.rankKeyMs ?? Number.MAX_SAFE_INTEGER) -
+            (b.rankKeyMs ?? Number.MAX_SAFE_INTEGER),
+        )
+        .map((probe) => probe.node),
+    [probes],
+  )
+
+  const startScan = async () => {
+    if (!nodes.length) {
+      showNotice.error('先读取节点列表')
+      return
+    }
+    const targets = filter.trim()
+      ? nodes.filter((node) =>
+          node.toLowerCase().includes(filter.trim().toLowerCase()),
+        )
+      : nodes
+    if (!targets.length) {
+      showNotice.error('当前筛选没有节点')
+      return
+    }
+
+    setRunning(true)
+    setProbes({})
+    setDone(0)
+    setTotal(targets.length)
+
+    try {
+      await scanNodeHealth(targets, timeoutMs, withExitIp, (probe) => {
+        setProbes((previous) => ({ ...previous, [probe.node]: probe }))
+        setDone((value) => value + 1)
+      })
+      showNotice.success('检测完成')
+    } catch (error: any) {
+      showNotice.error('检测失败', error)
+    } finally {
+      setRunning(false)
+    }
+  }
+
+  const applyGroup = async () => {
+    if (!candidates.length) {
+      showNotice.error('没有符合条件的节点，保留现有分组')
+      return
+    }
+    setApplying(true)
+    try {
+      const outcome = await applyPureGroup(candidates)
+      if (outcome.persisted) {
+        showNotice.success(
+          `已写入「🌟 纯净节点」，共 ${outcome.applied} 个节点`,
+        )
+      } else {
+        showNotice.warning(
+          `已生效 ${outcome.applied} 个节点，但未持久化`,
+          outcome.note ?? '',
+        )
+      }
+    } catch (error: any) {
+      showNotice.error('写入分组失败', error)
+    } finally {
+      setApplying(false)
+    }
+  }
+
+  return (
+    <BasePage
+      title="节点体检"
+      header={
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+          <Button
+            size="small"
+            variant="outlined"
+            startIcon={
+              loading ? <CircularProgress size={14} /> : <ScienceOutlined />
+            }
+            disabled={loading || running}
+            onClick={loadNodes}
+          >
+            读取节点
+          </Button>
+          <Button
+            size="small"
+            variant="contained"
+            startIcon={
+              running ? <CircularProgress size={14} /> : <PlayArrowRounded />
+            }
+            disabled={running || !nodes.length}
+            onClick={startScan}
+          >
+            开始检测
+          </Button>
+          <Button
+            size="small"
+            variant="outlined"
+            color="success"
+            startIcon={
+              applying ? <CircularProgress size={14} /> : <SaveOutlined />
+            }
+            disabled={applying || running || !candidates.length}
+            onClick={applyGroup}
+          >
+            应用分组（{candidates.length}）
+          </Button>
+        </Box>
+      }
+    >
+      <Box
+        sx={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          gap: 2,
+          alignItems: 'center',
+          pb: 1,
+        }}
+      >
+        <TextField
+          size="small"
+          placeholder="按名称筛选节点"
+          value={filter}
+          onChange={(event) => setFilter(event.target.value)}
+          slotProps={{
+            input: {
+              startAdornment: (
+                <SearchRounded fontSize="small" sx={{ mr: 0.5 }} />
+              ),
+            },
+          }}
+          sx={{ minWidth: 220 }}
+        />
+        <TextField
+          size="small"
+          select
+          label="单次超时"
+          value={timeoutMs}
+          onChange={(event) => setTimeoutMs(Number(event.target.value))}
+          sx={{ width: 120 }}
+        >
+          <MenuItem value={5000}>5 秒</MenuItem>
+          <MenuItem value={8000}>8 秒</MenuItem>
+          <MenuItem value={12000}>12 秒</MenuItem>
+        </TextField>
+        <FormControlLabel
+          control={
+            <Switch
+              checked={withExitIp}
+              onChange={(event) => setWithExitIp(event.target.checked)}
+            />
+          }
+          label="查询出口 IP"
+        />
+        <Typography variant="body2" color="text.secondary">
+          节点 {nodes.length} 个 · 候选 {candidates.length} 个
+        </Typography>
+      </Box>
+
+      {running && (
+        <Box sx={{ pb: 1 }}>
+          <LinearProgress
+            variant={total ? 'determinate' : 'indeterminate'}
+            value={total ? (done / total) * 100 : 0}
+          />
+          <Typography variant="caption" color="text.secondary">
+            {done}/{total} 已完成；检测期间会临时增加回环入口，结束后自动恢复
+          </Typography>
+        </Box>
+      )}
+
+      <Divider sx={{ mb: 1 }} />
+
+      <Box sx={{ overflowY: 'auto', flex: 1, pr: 0.5 }}>
+        {!visible.length && (
+          <Box sx={{ py: 6, textAlign: 'center', color: 'text.secondary' }}>
+            <Typography variant="body2">
+              点「读取节点」加载当前订阅节点，再「开始检测」。
+            </Typography>
+            <Typography variant="caption">
+              判定标准：Google 不跳香港域名 + GitHub 正常 + 非香港出口。
+            </Typography>
+          </Box>
+        )}
+
+        {visible.map((node) => {
+          const probe = probes[node]
+          const googleTier = statusTier(probe?.google?.status)
+          const githubTier = statusTier(probe?.github?.status)
+          return (
+            <Accordion
+              key={node}
+              disableGutters
+              square
+              sx={{
+                '&:before': { display: 'none' },
+                background: 'transparent',
+              }}
+            >
+              <AccordionSummary expandIcon={<ExpandMore />}>
+                <Box
+                  sx={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 1,
+                    width: '100%',
+                    pr: 1,
+                    minWidth: 0,
+                  }}
+                >
+                  <Tooltip title={probe?.candidate ? '符合推荐条件' : ''}>
+                    <Box
+                      sx={{ display: 'flex', alignItems: 'center', width: 18 }}
+                    >
+                      {!probe && (
+                        <HelpOutlined fontSize="small" color="disabled" />
+                      )}
+                      {probe?.candidate && (
+                        <CheckCircleOutlined fontSize="small" color="success" />
+                      )}
+                      {probe && !probe.candidate && (
+                        <ErrorOutlined fontSize="small" color="disabled" />
+                      )}
+                    </Box>
+                  </Tooltip>
+                  <Typography
+                    variant="body2"
+                    sx={{
+                      flex: 1,
+                      minWidth: 0,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      fontWeight: probe?.candidate ? 600 : 400,
+                    }}
+                  >
+                    {node}
+                  </Typography>
+                  {probe?.google && (
+                    <Chip
+                      size="small"
+                      variant="outlined"
+                      color={chipColor(googleTier)}
+                      label={`G ${probe.google.reason}`}
+                    />
+                  )}
+                  {probe?.github && (
+                    <Chip
+                      size="small"
+                      variant="outlined"
+                      color={chipColor(githubTier)}
+                      label={`GH ${probe.github.reason}`}
+                    />
+                  )}
+                  {probe?.exitIp?.country && (
+                    <Chip size="small" label={probe.exitIp.country} />
+                  )}
+                  <Typography
+                    variant="caption"
+                    color="text.secondary"
+                    sx={{ width: 64, textAlign: 'right' }}
+                  >
+                    {fmtMs(probe?.google?.headerMs)}
+                  </Typography>
+                </Box>
+              </AccordionSummary>
+              <AccordionDetails sx={{ pt: 0 }}>
+                {!probe && (
+                  <Typography variant="caption" color="text.secondary">
+                    尚未检测
+                  </Typography>
+                )}
+                {probe && (
+                  <Box sx={{ display: 'grid', gap: 0.75 }}>
+                    {(
+                      [
+                        ['Google', probe.google],
+                        ['GitHub', probe.github],
+                      ] as const
+                    ).map(([label, outcome]) =>
+                      outcome ? (
+                        <Box key={label} sx={{ display: 'grid', gap: 0.25 }}>
+                          <Typography variant="caption" color="text.secondary">
+                            {label}：HTTP {outcome.httpCode ?? '—'} · 响应头{' '}
+                            {fmtMs(outcome.headerMs)} · 用时{' '}
+                            {fmtMs(outcome.totalMs)} · 样本{' '}
+                            {outcome.sampleBytes}B
+                            {outcome.observedHkDomain
+                              ? ' · 曾出现香港域名'
+                              : ''}
+                            {outcome.observedCnDomain
+                              ? ' · 曾出现中国域名'
+                              : ''}
+                          </Typography>
+                          {outcome.chain.map((hop) => (
+                            <Typography
+                              key={`${label}-${hop.url}-${hop.httpCode}`}
+                              variant="caption"
+                              sx={{
+                                fontFamily: 'monospace',
+                                wordBreak: 'break-all',
+                              }}
+                            >
+                              {hop.httpCode} {hop.url}
+                              {hop.location ? ` → ${hop.location}` : ''}
+                            </Typography>
+                          ))}
+                          {outcome.error && (
+                            <Typography variant="caption" color="error">
+                              {outcome.error}
+                            </Typography>
+                          )}
+                        </Box>
+                      ) : null,
+                    )}
+                    <Typography variant="caption" color="text.secondary">
+                      出口 IP：{probe.exitIp?.ip ?? '未查询'} · 地区{' '}
+                      {probe.exitIp?.country ?? '未知'} · ASN{' '}
+                      {probe.exitIp?.asn ?? '未知'} · {probe.exitIp?.org ?? ''}
+                    </Typography>
+                    {probe.exitIp?.error && (
+                      <Typography variant="caption" color="error">
+                        IP 查询：{probe.exitIp.error}
+                      </Typography>
+                    )}
+                  </Box>
+                )}
+              </AccordionDetails>
+            </Accordion>
+          )
+        })}
+      </Box>
+    </BasePage>
+  )
+}
+
+export default NodeCheckPage

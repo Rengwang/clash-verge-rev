@@ -9,7 +9,8 @@
         "rules": "قوانین",
         "logs": "لاگ‌ها",
         "unlock": "Test",
-        "settings": "تنظیمات"
+        "settings": "تنظیمات",
+        "nodecheck": "Check"
       },
       "menu": {
         "reorderMode": "Menu reorder mode",

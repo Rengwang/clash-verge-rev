@@ -6,10 +6,12 @@ import { debugLog } from '@/utils/debug'
 
 import { commands } from './bindings'
 import type {
+  ApplyOutcome,
   DownloadEvent,
   JsonValue,
   ListenerProbe,
   ProxyPortSettings,
+  NodeProbe,
   UnlockItem,
   ProxyViewV1_Serialize as ProxyViewV1,
   ProfileSelection,
@@ -502,4 +504,33 @@ export async function checkMediaUnlock(onComplete: Channel<UnlockItem>) {
 
 export async function checkMediaUnlockItem(name: string) {
   return commands.checkMediaUnlockItem(name)
+}
+
+export type {
+  ApplyOutcome,
+  ExitIp,
+  Hop,
+  NodeProbe,
+  Outcome,
+  ProbeStatus,
+} from './bindings'
+
+/** Per-node Google / GitHub health scan, fed by a streaming channel. */
+export async function scanNodeHealth(
+  nodes: string[],
+  timeoutMs: number,
+  withExitIp: boolean,
+  onComplete: (probe: NodeProbe) => void,
+): Promise<NodeProbe[]> {
+  const channel = new Channel<NodeProbe>()
+  channel.onmessage = onComplete
+  return commands.scanNodeHealth(nodes, timeoutMs, withExitIp, channel)
+}
+
+export async function getNodecheckNodes(): Promise<string[]> {
+  return commands.getNodecheckNodes()
+}
+
+export async function applyPureGroup(nodes: string[]): Promise<ApplyOutcome> {
+  return commands.applyPureGroup(nodes)
 }

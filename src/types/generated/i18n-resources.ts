@@ -247,6 +247,7 @@ export interface TranslationResources {
             connections: string
             home: string
             logs: string
+            nodecheck: string
             profiles: string
             proxies: string
             rules: string

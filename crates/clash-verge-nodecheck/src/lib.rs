@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use reqwest::{Client, Proxy, redirect::Policy};
+use reqwest::{redirect::Policy, Client, Proxy};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -157,7 +157,11 @@ pub fn client_for_port(port: u16) -> anyhow::Result<Client> {
 fn host_of(url: &str) -> String {
     reqwest::Url::parse(url)
         .ok()
-        .and_then(|parsed| parsed.host_str().map(|host| host.trim_end_matches('.').to_ascii_lowercase()))
+        .and_then(|parsed| {
+            parsed
+                .host_str()
+                .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+        })
         .unwrap_or_default()
 }
 
@@ -193,7 +197,9 @@ pub fn looks_hong_kong(node: &str, exit_country: Option<&str>) -> bool {
         || lowered.contains("hong kong")
         || lowered.contains("hongkong")
         || lowered.contains("hkg")
-        || lowered.split(|c: char| !c.is_ascii_alphanumeric()).any(|token| token == "hk")
+        || lowered
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|token| token == "hk")
 }
 
 async fn read_sample(response: &mut reqwest::Response) -> (BytesMut, Option<String>) {
@@ -212,11 +218,7 @@ async fn read_sample(response: &mut reqwest::Response) -> (BytesMut, Option<Stri
 }
 
 /// Walk one URL from the given node entry and classify what came back.
-async fn probe(
-    client: &Client,
-    service: Service,
-    timeout: Duration,
-) -> Outcome {
+async fn probe(client: &Client, service: Service, timeout: Duration) -> Outcome {
     let start = Instant::now();
     let mut chain: Vec<Hop> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -275,7 +277,11 @@ async fn probe(
             .get("location")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        chain.push(Hop { url: current.clone(), http_code: code, location: location.clone() });
+        chain.push(Hop {
+            url: current.clone(),
+            http_code: code,
+            location: location.clone(),
+        });
 
         if matches!(code, 301 | 302 | 303 | 307 | 308) {
             let Some(location) = location else {
@@ -316,7 +322,15 @@ async fn probe(
         let (body, body_error) = read_sample(&mut response).await;
         sample_bytes = body.len();
         error = body_error;
-        status = classify(service, &current, code, &body, response.headers(), &chain, error.is_some());
+        status = classify(
+            service,
+            &current,
+            code,
+            &body,
+            response.headers(),
+            &chain,
+            error.is_some(),
+        );
         break;
     }
 
@@ -406,9 +420,7 @@ fn classify(
             if truncated || body.is_empty() || !is_html {
                 return ProbeStatus::Unknown;
             }
-            if (host == "google.com" || host == "www.google.com")
-                && matches!(path.as_str(), "" | "/" | "/search")
-            {
+            if (host == "google.com" || host == "www.google.com") && matches!(path.as_str(), "" | "/" | "/search") {
                 return ProbeStatus::GoogleOk;
             }
             if is_google_host(&host) {
@@ -433,10 +445,7 @@ fn classify(
 
 async fn read_exit_ip(client: &Client, timeout: Duration) -> ExitIp {
     let mut result = ExitIp::default();
-    let request = client
-        .get(IP_URL)
-        .timeout(timeout)
-        .header("Accept", "application/json");
+    let request = client.get(IP_URL).timeout(timeout).header("Accept", "application/json");
     let Ok(mut response) = request.send().await else {
         result.error = Some("IP 服务请求失败".to_owned());
         return result;
@@ -516,10 +525,8 @@ pub async fn probe_node(node: &str, port: u16, timeout: Duration, with_exit_ip: 
 
     let is_hk = looks_hong_kong(node, probe_result.exit_ip.as_ref().and_then(|ip| ip.country.as_deref()));
     let hk_domain = google.observed_hk_domain || github.observed_hk_domain;
-    probe_result.candidate = google.status == ProbeStatus::GoogleOk
-        && github.status == ProbeStatus::GithubOk
-        && !hk_domain
-        && !is_hk;
+    probe_result.candidate =
+        google.status == ProbeStatus::GoogleOk && github.status == ProbeStatus::GithubOk && !hk_domain && !is_hk;
     probe_result.rank_key_ms = probe_result.candidate.then_some(google.header_ms.unwrap_or(u64::MAX));
     probe_result.google = Some(google);
     probe_result.github = Some(github);
@@ -527,7 +534,13 @@ pub async fn probe_node(node: &str, port: u16, timeout: Duration, with_exit_ip: 
 }
 
 /// Probe many nodes with a bounded number of concurrent scans, reporting each completion.
-pub async fn check_nodes<F>(targets: Vec<(String, u16)>, concurrency: usize, timeout: Duration, with_exit_ip: bool, on_done: F) -> Vec<NodeProbe>
+pub async fn check_nodes<F>(
+    targets: Vec<(String, u16)>,
+    concurrency: usize,
+    timeout: Duration,
+    with_exit_ip: bool,
+    on_done: F,
+) -> Vec<NodeProbe>
 where
     F: Fn(&NodeProbe) + Send + Sync + 'static,
 {

@@ -18,6 +18,10 @@ export const navigationItems = {
     label: 'layout.components.navigation.tabs.unlock',
     path: '/unlock',
   },
+  nodecheck: {
+    label: 'layout.components.navigation.tabs.nodecheck',
+    path: '/nodecheck',
+  },
   settings: {
     label: 'layout.components.navigation.tabs.settings',
     path: '/settings',
