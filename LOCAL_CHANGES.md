@@ -8,7 +8,10 @@
 `🌟 纯净节点` 选择组，插到 `Google` 组首位。
 
 判定与 `check_google_nodes.py` 一致：
-`Google 不跳香港域名` + `GitHub 正常响应` + `非香港出口` → 候选；按 Google 响应头耗时排序。
+`Google 不跳香港域名` + `GitHub 正常响应` + `非香港出口` → 候选。
+
+排序可按延迟（Google 响应头耗时）或按网速（候选节点下载实测 MB/s，5/10/20 MB 可选，
+默认 10 MB，Cloudflare 优先、Cachefly 兜底）。测速只对候选节点执行，避免浪费流量。
 
 ## 新增文件（上游不存在，rebase 不会冲突）
 

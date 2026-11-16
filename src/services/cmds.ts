@@ -520,11 +520,18 @@ export async function scanNodeHealth(
   nodes: string[],
   timeoutMs: number,
   withExitIp: boolean,
+  speedLimitBytes: number | null,
   onComplete: (probe: NodeProbe) => void,
 ): Promise<NodeProbe[]> {
   const channel = new Channel<NodeProbe>()
   channel.onmessage = onComplete
-  return commands.scanNodeHealth(nodes, timeoutMs, withExitIp, channel)
+  return commands.scanNodeHealth(
+    nodes,
+    timeoutMs,
+    withExitIp,
+    speedLimitBytes,
+    channel,
+  )
 }
 
 export async function getNodecheckNodes(): Promise<string[]> {

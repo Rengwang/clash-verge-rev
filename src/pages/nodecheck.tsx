@@ -74,6 +74,9 @@ const NodeCheckPage = () => {
   const [filter, setFilter] = useState('')
   const [timeoutMs, setTimeoutMs] = useState(8000)
   const [withExitIp, setWithExitIp] = useState(true)
+  const [speedEnabled, setSpeedEnabled] = useState(true)
+  const [speedLimitMb, setSpeedLimitMb] = useState(10)
+  const [sortBy, setSortBy] = useState<'latency' | 'speed'>('latency')
   const [applying, setApplying] = useState(false)
   const [loading, setLoading] = useState(false)
 
@@ -100,6 +103,10 @@ const NodeCheckPage = () => {
       const a = probes[left]
       const b = probes[right]
       if (a.candidate !== b.candidate) return a.candidate ? -1 : 1
+      if (a.candidate && sortBy === 'speed') {
+        const delta = (b.speed?.mbps ?? -1) - (a.speed?.mbps ?? -1)
+        if (delta !== 0) return delta
+      }
       const keyA = a.rankKeyMs ?? Number.MAX_SAFE_INTEGER
       const keyB = b.rankKeyMs ?? Number.MAX_SAFE_INTEGER
       if (keyA !== keyB) return keyA - keyB
@@ -107,20 +114,22 @@ const NodeCheckPage = () => {
     })
     const pending = matches.filter((node) => !probes[node])
     return [...known, ...pending]
-  }, [nodes, probes, filter])
+  }, [nodes, probes, filter, sortBy])
 
-  const candidates = useMemo(
-    () =>
-      Object.values(probes)
-        .filter((probe) => probe.candidate)
-        .sort(
-          (a, b) =>
-            (a.rankKeyMs ?? Number.MAX_SAFE_INTEGER) -
-            (b.rankKeyMs ?? Number.MAX_SAFE_INTEGER),
-        )
-        .map((probe) => probe.node),
-    [probes],
-  )
+  const candidates = useMemo(() => {
+    const list = Object.values(probes).filter((probe) => probe.candidate)
+    list.sort((a, b) => {
+      if (sortBy === 'speed') {
+        const delta = (b.speed?.mbps ?? -1) - (a.speed?.mbps ?? -1)
+        if (delta !== 0) return delta
+      }
+      return (
+        (a.rankKeyMs ?? Number.MAX_SAFE_INTEGER) -
+        (b.rankKeyMs ?? Number.MAX_SAFE_INTEGER)
+      )
+    })
+    return list.map((probe) => probe.node)
+  }, [probes, sortBy])
 
   const startScan = async () => {
     if (!nodes.length) {
@@ -143,10 +152,17 @@ const NodeCheckPage = () => {
     setTotal(targets.length)
 
     try {
-      await scanNodeHealth(targets, timeoutMs, withExitIp, (probe) => {
-        setProbes((previous) => ({ ...previous, [probe.node]: probe }))
-        setDone((value) => value + 1)
-      })
+      const speedLimitBytes = speedEnabled ? speedLimitMb * 1024 * 1024 : null
+      await scanNodeHealth(
+        targets,
+        timeoutMs,
+        withExitIp,
+        speedLimitBytes,
+        (probe) => {
+          setProbes((previous) => ({ ...previous, [probe.node]: probe }))
+          setDone((value) => value + 1)
+        },
+      )
       showNotice.success('检测完成')
     } catch (error: any) {
       showNotice.error('检测失败', error)
@@ -266,6 +282,41 @@ const NodeCheckPage = () => {
           }
           label="查询出口 IP"
         />
+        <FormControlLabel
+          control={
+            <Switch
+              checked={speedEnabled}
+              onChange={(event) => setSpeedEnabled(event.target.checked)}
+            />
+          }
+          label="下载测速"
+        />
+        <TextField
+          size="small"
+          select
+          label="测速大小"
+          value={speedLimitMb}
+          onChange={(event) => setSpeedLimitMb(Number(event.target.value))}
+          disabled={!speedEnabled}
+          sx={{ width: 120 }}
+        >
+          <MenuItem value={5}>5 MB</MenuItem>
+          <MenuItem value={10}>10 MB</MenuItem>
+          <MenuItem value={20}>20 MB</MenuItem>
+        </TextField>
+        <TextField
+          size="small"
+          select
+          label="排序"
+          value={sortBy}
+          onChange={(event) =>
+            setSortBy(event.target.value as 'latency' | 'speed')
+          }
+          sx={{ width: 120 }}
+        >
+          <MenuItem value="latency">按延迟</MenuItem>
+          <MenuItem value="speed">按网速</MenuItem>
+        </TextField>
         <Typography variant="body2" color="text.secondary">
           节点 {nodes.length} 个 · 候选 {candidates.length} 个
         </Typography>
@@ -292,7 +343,8 @@ const NodeCheckPage = () => {
               点「读取节点」加载当前订阅节点，再「开始检测」。
             </Typography>
             <Typography variant="caption">
-              判定标准：Google 不跳香港域名 + GitHub 正常 + 非香港出口。
+              判定标准：Google 不跳香港域名 + GitHub 正常 + 非香港出口；
+              候选节点可选下载测速，排序支持按延迟或按网速。
             </Typography>
           </Box>
         )}
@@ -369,6 +421,14 @@ const NodeCheckPage = () => {
                   {probe?.exitIp?.country && (
                     <Chip size="small" label={probe.exitIp.country} />
                   )}
+                  {probe?.speed && (
+                    <Chip
+                      size="small"
+                      variant="outlined"
+                      color="info"
+                      label={`${(probe.speed.mbps ?? 0).toFixed(1)} MB/s`}
+                    />
+                  )}
                   <Typography
                     variant="caption"
                     color="text.secondary"
@@ -426,6 +486,15 @@ const NodeCheckPage = () => {
                           )}
                         </Box>
                       ) : null,
+                    )}
+                    {probe.speed && (
+                      <Typography variant="caption" color="text.secondary">
+                        下载测速：{(probe.speed.mbps ?? 0).toFixed(2)} MB/s ·
+                        采样 {(probe.speed.bytes / (1024 * 1024)).toFixed(1)} MB
+                        · 用时 {fmtMs(probe.speed.elapsedMs)} · 首字节{' '}
+                        {fmtMs(probe.speed.firstByteMs)}
+                        {probe.speed.error ? ` · ${probe.speed.error}` : ''}
+                      </Typography>
                     )}
                     <Typography variant="caption" color="text.secondary">
                       出口 IP：{probe.exitIp?.ip ?? '未查询'} · 地区{' '}

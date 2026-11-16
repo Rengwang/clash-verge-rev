@@ -174,6 +174,7 @@ pub async fn scan<F>(
     nodes: Vec<std::string::String>,
     timeout_ms: u64,
     with_exit_ip: bool,
+    speed_limit_bytes: Option<u64>,
     on_done: F,
 ) -> Result<Vec<NodeProbe>>
 where
@@ -221,6 +222,7 @@ where
         CONCURRENCY,
         Duration::from_millis(timeout_ms.clamp(2000, 120_000)),
         with_exit_ip,
+        speed_limit_bytes,
         on_done,
     )
     .await;

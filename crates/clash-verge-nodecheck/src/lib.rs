@@ -106,6 +106,18 @@ pub struct ExitIp {
     pub error: Option<String>,
 }
 
+/// Measured download throughput through one node.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeedResult {
+    /// Megabytes per second (1 MB = 1024 × 1024 bytes).
+    pub mbps: f64,
+    pub bytes: u64,
+    pub elapsed_ms: u64,
+    pub first_byte_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
 /// Everything known about one node after a scan.
 #[derive(Clone, Debug, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
@@ -114,8 +126,9 @@ pub struct NodeProbe {
     pub google: Option<Outcome>,
     pub github: Option<Outcome>,
     pub exit_ip: Option<ExitIp>,
+    pub speed: Option<SpeedResult>,
     pub candidate: bool,
-    /// Sort key for the recommendation list: Google header latency.
+    /// Sort key for the latency ranking: Google header latency.
     pub rank_key_ms: Option<u64>,
 }
 
@@ -484,13 +497,87 @@ async fn read_exit_ip(client: &Client, timeout: Duration) -> ExitIp {
     result
 }
 
-/// Probe one node: Google, GitHub and (optionally) its exit address.
-pub async fn probe_node(node: &str, port: u16, timeout: Duration, with_exit_ip: bool) -> NodeProbe {
+/// Download endpoints used for the throughput probe, in fallback order.
+/// The first one honours an exact byte budget; the second is a fixed 10 MB file.
+fn speed_url(limit_bytes: u64) -> std::string::String {
+    format!("https://speed.cloudflare.com/__down?bytes={limit_bytes}")
+}
+
+const SPEED_FALLBACK_URL: &str = "https://cachefly.cachefly.net/10mb.test";
+
+/// Measure download throughput through one node, capped at `limit_bytes`.
+async fn read_speed(client: &Client, limit_bytes: u64, timeout: Duration) -> SpeedResult {
+    let mut result = SpeedResult::default();
+    let limit_bytes = limit_bytes.clamp(256 * 1024, 64 * 1024 * 1024);
+
+    for url in [speed_url(limit_bytes), SPEED_FALLBACK_URL.to_owned()] {
+        let start = Instant::now();
+        let request = client
+            .get(&url)
+            .timeout(timeout)
+            .header("Accept-Encoding", "identity")
+            .header("Cache-Control", "no-cache");
+        let Ok(mut response) = request.send().await else {
+            result.error = Some("测速请求失败".to_owned());
+            continue;
+        };
+        if !response.status().is_success() {
+            result.error = Some(format!("测速 HTTP {}", response.status().as_u16()));
+            continue;
+        }
+
+        let mut first_byte_ms = None;
+        let mut bytes: u64 = 0;
+        loop {
+            if bytes >= limit_bytes || start.elapsed() >= timeout {
+                break;
+            }
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if first_byte_ms.is_none() {
+                        first_byte_ms = Some(u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX));
+                    }
+                    bytes += chunk.len() as u64;
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    if bytes == 0 {
+                        result.error = Some(error.to_string());
+                    }
+                    break;
+                }
+            }
+        }
+
+        if bytes == 0 {
+            continue;
+        }
+        let elapsed = start.elapsed().as_secs_f64().max(0.001);
+        result.bytes = bytes;
+        result.elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        result.first_byte_ms = first_byte_ms;
+        result.mbps = (bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+        result.error = None;
+        return result;
+    }
+
+    result
+}
+
+/// Probe one node: Google, GitHub, its exit address and (for candidates) download speed.
+pub async fn probe_node(
+    node: &str,
+    port: u16,
+    timeout: Duration,
+    with_exit_ip: bool,
+    speed_limit: Option<u64>,
+) -> NodeProbe {
     let mut probe_result = NodeProbe {
         node: node.to_owned(),
         google: None,
         github: None,
         exit_ip: None,
+        speed: None,
         candidate: false,
         rank_key_ms: None,
     };
@@ -528,6 +615,12 @@ pub async fn probe_node(node: &str, port: u16, timeout: Duration, with_exit_ip: 
     probe_result.candidate =
         google.status == ProbeStatus::GoogleOk && github.status == ProbeStatus::GithubOk && !hk_domain && !is_hk;
     probe_result.rank_key_ms = probe_result.candidate.then_some(google.header_ms.unwrap_or(u64::MAX));
+
+    // Only nodes worth recommending are worth the bandwidth.
+    if let (true, Some(limit)) = (probe_result.candidate, speed_limit) {
+        probe_result.speed = Some(read_speed(&client, limit, Duration::from_secs(25)).await);
+    }
+
     probe_result.google = Some(google);
     probe_result.github = Some(github);
     probe_result
@@ -539,6 +632,7 @@ pub async fn check_nodes<F>(
     concurrency: usize,
     timeout: Duration,
     with_exit_ip: bool,
+    speed_limit: Option<u64>,
     on_done: F,
 ) -> Vec<NodeProbe>
 where
@@ -554,7 +648,7 @@ where
         let on_done = on_done.clone();
         tasks.spawn(async move {
             let _permit = permits.acquire_owned().await.expect("semaphore is never closed");
-            let probe_result = probe_node(&node, port, timeout, with_exit_ip).await;
+            let probe_result = probe_node(&node, port, timeout, with_exit_ip, speed_limit).await;
             on_done(&probe_result);
             probe_result
         });
@@ -569,9 +663,24 @@ where
 }
 
 /// Candidate ordering shared by the UI list and the generated group.
-pub fn ranked(mut probes: Vec<NodeProbe>) -> Vec<NodeProbe> {
+/// `by_speed` ranks by measured throughput (descending) and falls back to latency.
+pub fn ranked(mut probes: Vec<NodeProbe>, by_speed: bool) -> Vec<NodeProbe> {
     probes.retain(|probe| probe.candidate);
-    probes.sort_by_key(|probe| probe.rank_key_ms.unwrap_or(u64::MAX));
+    if by_speed {
+        probes.sort_by(|left, right| {
+            let speed = |probe: &NodeProbe| probe.speed.as_ref().map_or(0.0, |speed| speed.mbps);
+            speed(right)
+                .partial_cmp(&speed(left))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    left.rank_key_ms
+                        .unwrap_or(u64::MAX)
+                        .cmp(&right.rank_key_ms.unwrap_or(u64::MAX))
+                })
+        });
+    } else {
+        probes.sort_by_key(|probe| probe.rank_key_ms.unwrap_or(u64::MAX));
+    }
     probes
 }
 
