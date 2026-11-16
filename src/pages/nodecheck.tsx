@@ -25,7 +25,7 @@ import {
   Tooltip,
   Typography,
 } from '@mui/material'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 
 import { BasePage } from '@/components/base'
 import {
@@ -65,9 +65,38 @@ const chipColor = (tier: Tier) =>
 const fmtMs = (value?: number | null) =>
   value === null || value === undefined ? '—' : `${Math.round(value)}ms`
 
+const STORAGE_KEY = 'clash_verge_nodecheck_results'
+
+type StoredResults = {
+  savedAt: number
+  nodes: string[]
+  probes: Record<string, NodeProbe>
+}
+
+const loadStoredResults = (): StoredResults | null => {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as StoredResults
+    if (!parsed?.savedAt || !Array.isArray(parsed.nodes) || !parsed.probes) {
+      return null
+    }
+    return parsed
+  } catch (error) {
+    console.error('读取上次检测结果失败', error)
+    return null
+  }
+}
+
 const NodeCheckPage = () => {
-  const [nodes, setNodes] = useState<string[]>([])
-  const [probes, setProbes] = useState<Record<string, NodeProbe>>({})
+  const [initial] = useState(loadStoredResults)
+  const [nodes, setNodes] = useState<string[]>(() => initial?.nodes ?? [])
+  const [probes, setProbes] = useState<Record<string, NodeProbe>>(
+    () => initial?.probes ?? {},
+  )
+  const [savedAt, setSavedAt] = useState<number | null>(
+    () => initial?.savedAt ?? null,
+  )
   const [running, setRunning] = useState(false)
   const [done, setDone] = useState(0)
   const [total, setTotal] = useState(0)
@@ -79,6 +108,34 @@ const NodeCheckPage = () => {
   const [sortBy, setSortBy] = useState<'latency' | 'speed'>('latency')
   const [applying, setApplying] = useState(false)
   const [loading, setLoading] = useState(false)
+
+  // Keep the last report until the next scan starts, so leaving the page loses nothing.
+  useEffect(() => {
+    if (!Object.keys(probes).length) return
+    const timer = window.setTimeout(() => {
+      const stamp = Date.now()
+      try {
+        window.localStorage.setItem(
+          STORAGE_KEY,
+          JSON.stringify({ savedAt: stamp, nodes, probes }),
+        )
+        setSavedAt(stamp)
+      } catch (error) {
+        console.error('保存检测结果失败', error)
+      }
+    }, 600)
+    return () => window.clearTimeout(timer)
+  }, [probes, nodes])
+
+  const clearResults = () => {
+    setProbes({})
+    setSavedAt(null)
+    try {
+      window.localStorage.removeItem(STORAGE_KEY)
+    } catch (error) {
+      console.error('清空检测结果失败', error)
+    }
+  }
 
   const loadNodes = async () => {
     setLoading(true)
@@ -148,6 +205,12 @@ const NodeCheckPage = () => {
 
     setRunning(true)
     setProbes({})
+    setSavedAt(null)
+    try {
+      window.localStorage.removeItem(STORAGE_KEY)
+    } catch (error) {
+      console.error('清空检测结果失败', error)
+    }
     setDone(0)
     setTotal(targets.length)
 
@@ -319,7 +382,15 @@ const NodeCheckPage = () => {
         </TextField>
         <Typography variant="body2" color="text.secondary">
           节点 {nodes.length} 个 · 候选 {candidates.length} 个
+          {savedAt ? ` · 上次检测 ${new Date(savedAt).toLocaleString()}` : ''}
         </Typography>
+        <Button
+          size="small"
+          onClick={clearResults}
+          disabled={running || !Object.keys(probes).length}
+        >
+          清空结果
+        </Button>
       </Box>
 
       {running && (
@@ -340,7 +411,8 @@ const NodeCheckPage = () => {
         {!visible.length && (
           <Box sx={{ py: 6, textAlign: 'center', color: 'text.secondary' }}>
             <Typography variant="body2">
-              点「读取节点」加载当前订阅节点，再「开始检测」。
+              点「读取节点」加载当前订阅节点，再「开始检测」。上次结果会保留，
+              直到你重新检测或点「清空结果」。
             </Typography>
             <Typography variant="caption">
               判定标准：Google 不跳香港域名 + GitHub 正常 + 非香港出口；

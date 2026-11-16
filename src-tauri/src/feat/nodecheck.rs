@@ -263,6 +263,15 @@ pub async fn apply_group(nodes: Vec<std::string::String>) -> Result<ApplyOutcome
     if nodes.is_empty() {
         bail!("没有符合条件的节点，保留现有分组");
     }
+    // A restored report may predate a subscription update; only keep nodes the core still knows.
+    let proxies = handle::Handle::mihomo().get_proxies().await?;
+    let nodes: Vec<std::string::String> = nodes
+        .into_iter()
+        .filter(|node| proxies.proxies.contains_key(node.as_str()))
+        .collect();
+    if nodes.is_empty() {
+        bail!("候选节点已不在当前订阅中，请重新检测");
+    }
     let original = runtime_yaml().await?;
     let mut config: Value = serde_yaml_ng::from_str(&original)?;
     let root = config
