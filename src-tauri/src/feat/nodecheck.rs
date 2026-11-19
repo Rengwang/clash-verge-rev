@@ -306,7 +306,7 @@ pub async fn apply_group(nodes: Vec<std::string::String>) -> Result<ApplyOutcome
         .select_node_for_group(GOOGLE_GROUP, GROUP_NAME)
         .await;
 
-    match persist_merge(&nodes).await {
+    match persist_group_extension(&nodes).await {
         Ok(()) => Ok(ApplyOutcome {
             applied: nodes.len(),
             persisted: true,
@@ -322,30 +322,37 @@ pub async fn apply_group(nodes: Vec<std::string::String>) -> Result<ApplyOutcome
     }
 }
 
-/// Keep the group across restarts by writing it into the profile's merge extension.
-async fn persist_merge(nodes: &[std::string::String]) -> Result<()> {
+/// Keep the group across restarts through the profile's `groups` extension.
+///
+/// The group list is rebuilt by `use_seq` on every profile activation, so this is the only place
+/// where a custom group survives a subscription refresh, and the only place that controls its
+/// member order.
+async fn persist_group_extension(nodes: &[std::string::String]) -> Result<()> {
     let profiles = Config::profiles().await;
     let profiles = profiles.latest_arc();
     let current = profiles.current.clone().ok_or_else(|| anyhow!("没有激活的订阅"))?;
     let item = profiles.get_item(&current)?;
-    let merge_uid = item
+    let groups_uid = item
         .option
         .as_ref()
-        .and_then(|option| option.merge.clone())
-        .ok_or_else(|| anyhow!("当前订阅未绑定 Merge 扩展，请先在「订阅 → 编辑 → Merge」创建"))?;
+        .and_then(|option| option.groups.clone())
+        .ok_or_else(|| anyhow!("当前订阅未绑定「分组」扩展，请在「订阅 → 编辑 → 分组」创建后重试"))?;
 
-    let existing = crate::cmd::read_profile_file(merge_uid.to_string())
+    let existing = crate::cmd::read_profile_file(groups_uid.to_string())
         .await
-        .map_err(|error| anyhow!("读取 Merge 扩展失败：{error}"))?;
+        .map_err(|error| anyhow!("读取分组扩展失败：{error}"))?;
     let mut extension: Value = if existing.trim().is_empty() {
-        Value::Mapping(Mapping::new())
+        Value::Null
     } else {
-        serde_yaml_ng::from_str(&existing).map_err(|error| anyhow!("Merge 扩展不是合法 YAML：{error}"))?
+        serde_yaml_ng::from_str(&existing).map_err(|error| anyhow!("分组扩展不是合法 YAML：{error}"))?
     };
+    if extension.is_null() {
+        extension = Value::Mapping(Mapping::new());
+    }
 
     let root = extension
         .as_mapping_mut()
-        .ok_or_else(|| anyhow!("Merge 扩展顶层必须是映射"))?;
+        .ok_or_else(|| anyhow!("分组扩展顶层必须是映射"))?;
     let group = Value::Mapping(build_group(nodes));
     match root.get_mut(key("prepend")) {
         Some(Value::Sequence(items)) => {
@@ -356,12 +363,23 @@ async fn persist_merge(nodes: &[std::string::String]) -> Result<()> {
             root.insert(key("prepend"), Value::Sequence(vec![group]));
         }
     }
+    // Drop a same-named group coming from the subscription itself, so the name stays unique.
+    match root.get_mut(key("delete")) {
+        Some(Value::Sequence(items)) => {
+            if !items.iter().any(|item| item.as_str() == Some(GROUP_NAME)) {
+                items.push(Value::from(GROUP_NAME));
+            }
+        }
+        _ => {
+            root.insert(key("delete"), Value::Sequence(vec![Value::from(GROUP_NAME)]));
+        }
+    }
 
-    let outcome = crate::cmd::save_profile_file(merge_uid.to_string(), Some(serde_yaml_ng::to_string(&extension)?))
+    let outcome = crate::cmd::save_profile_file(groups_uid.to_string(), Some(serde_yaml_ng::to_string(&extension)?))
         .await
-        .map_err(|error| anyhow!("保存 Merge 扩展失败：{error}"))?;
+        .map_err(|error| anyhow!("保存分组扩展失败：{error}"))?;
     if !outcome.is_valid() {
-        bail!("Merge 扩展未通过校验：{outcome}");
+        bail!("分组扩展未通过校验：{outcome}");
     }
     Ok(())
 }

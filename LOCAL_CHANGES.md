@@ -55,9 +55,13 @@ bash scripts/local/build.sh
 
 ## 已知限制
 
-1. **分组持久化依赖 Merge 扩展**：当前订阅必须已绑定 Merge（订阅 → 编辑 → Merge）。
+1. **分组持久化依赖「分组」扩展**：当前订阅必须已绑定分组扩展（订阅 → 编辑 → 分组）。
    未绑定时分组只在本次运行生效，页面会明确提示。
+   另需移除旧脚本扩展里自建的 `🌟 纯净节点`（它会覆盖本功能写入的顺序），
+   本机已移除 `sbt2vgWU9FLP.js` 的 `google-node-checker` 段并备份为 `*.bak-before-nodecheck-*`。
 2. **检测期间会重载内核一次**：现有连接会瞬断（与脚本行为一致），结束后自动还原配置与各选择组。
+   分组持久化写入的是**「分组」扩展**（`option.groups`，`prepend`/`delete` 语义），不是 Merge：
+   Merge 只做深合并，`prepend` 键会被忽略。
 3. **自动更新已断开**：`tauri.local.conf.json` 把 endpoint 指向本 fork。若将来要自建更新，
    需 `pnpm tauri signer generate` 生成自己的密钥，替换 `pubkey` 并发布 `update.json`。
 4. **未公证**：本机构建是 ad-hoc 签名，自用可行，外发会被 Gatekeeper 拦。
