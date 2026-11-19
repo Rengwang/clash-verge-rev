@@ -25,7 +25,7 @@ import {
   Tooltip,
   Typography,
 } from '@mui/material'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { BasePage } from '@/components/base'
 import {
@@ -88,8 +88,41 @@ const loadStoredResults = (): StoredResults | null => {
   }
 }
 
+const OPTIONS_KEY = 'clash_verge_nodecheck_options'
+
+type SortMode = 'latency' | 'speed'
+
+type ScanOptions = {
+  timeoutMs: number
+  withExitIp: boolean
+  speedEnabled: boolean
+  speedLimitMb: number
+  sortBy: SortMode
+}
+
+const DEFAULT_OPTIONS: ScanOptions = {
+  timeoutMs: 8000,
+  withExitIp: true,
+  speedEnabled: true,
+  speedLimitMb: 10,
+  sortBy: 'latency',
+}
+
+const loadOptions = (): ScanOptions => {
+  try {
+    const raw = window.localStorage.getItem(OPTIONS_KEY)
+    if (!raw) return DEFAULT_OPTIONS
+    const parsed = JSON.parse(raw) as Partial<ScanOptions>
+    return { ...DEFAULT_OPTIONS, ...parsed }
+  } catch (error) {
+    console.error('读取检测选项失败', error)
+    return DEFAULT_OPTIONS
+  }
+}
+
 const NodeCheckPage = () => {
   const [initial] = useState(loadStoredResults)
+  const [options] = useState(loadOptions)
   const [nodes, setNodes] = useState<string[]>(() => initial?.nodes ?? [])
   const [probes, setProbes] = useState<Record<string, NodeProbe>>(
     () => initial?.probes ?? {},
@@ -101,13 +134,29 @@ const NodeCheckPage = () => {
   const [done, setDone] = useState(0)
   const [total, setTotal] = useState(0)
   const [filter, setFilter] = useState('')
-  const [timeoutMs, setTimeoutMs] = useState(8000)
-  const [withExitIp, setWithExitIp] = useState(true)
-  const [speedEnabled, setSpeedEnabled] = useState(true)
-  const [speedLimitMb, setSpeedLimitMb] = useState(10)
-  const [sortBy, setSortBy] = useState<'latency' | 'speed'>('latency')
+  const [timeoutMs, setTimeoutMs] = useState(options.timeoutMs)
+  const [withExitIp, setWithExitIp] = useState(options.withExitIp)
+  const [speedEnabled, setSpeedEnabled] = useState(options.speedEnabled)
+  const [speedLimitMb, setSpeedLimitMb] = useState(options.speedLimitMb)
+  const [sortBy, setSortBy] = useState<SortMode>(options.sortBy)
   const [applying, setApplying] = useState(false)
   const [loading, setLoading] = useState(false)
+
+  // Remember the controls: the chosen size / sort / switches should survive a page switch.
+  useEffect(() => {
+    const next: ScanOptions = {
+      timeoutMs,
+      withExitIp,
+      speedEnabled,
+      speedLimitMb,
+      sortBy,
+    }
+    try {
+      window.localStorage.setItem(OPTIONS_KEY, JSON.stringify(next))
+    } catch (error) {
+      console.error('保存检测选项失败', error)
+    }
+  }, [timeoutMs, withExitIp, speedEnabled, speedLimitMb, sortBy])
 
   // Keep the last report until the next scan starts, so leaving the page loses nothing.
   useEffect(() => {
@@ -137,18 +186,27 @@ const NodeCheckPage = () => {
     }
   }
 
-  const loadNodes = async () => {
+  const fetchNodes = async (): Promise<string[]> => {
     setLoading(true)
     try {
       const list = await getNodecheckNodes()
       setNodes(list)
-      showNotice.success(`读取到 ${list.length} 个节点`)
-    } catch (error: any) {
-      showNotice.error('读取节点失败', error)
+      return list
     } finally {
       setLoading(false)
     }
   }
+
+  // The page opens ready to scan: nodes are fetched once on mount unless a report restored them.
+  const bootstrappedRef = useRef(false)
+  useEffect(() => {
+    if (bootstrappedRef.current) return
+    bootstrappedRef.current = true
+    if (Object.keys(probes).length) return
+    getNodecheckNodes()
+      .then((list) => setNodes(list))
+      .catch((error) => console.error('预读节点失败', error))
+  }, [probes])
 
   const visible = useMemo(() => {
     const keyword = filter.trim().toLowerCase()
@@ -189,15 +247,20 @@ const NodeCheckPage = () => {
   }, [probes, sortBy])
 
   const startScan = async () => {
-    if (!nodes.length) {
-      showNotice.error('先读取节点列表')
-      return
+    let list = nodes
+    if (!list.length) {
+      try {
+        list = await fetchNodes()
+      } catch (error: any) {
+        showNotice.error('读取节点失败', error)
+        return
+      }
     }
     const targets = filter.trim()
-      ? nodes.filter((node) =>
+      ? list.filter((node) =>
           node.toLowerCase().includes(filter.trim().toLowerCase()),
         )
-      : nodes
+      : list
     if (!targets.length) {
       showNotice.error('当前筛选没有节点')
       return
@@ -266,22 +329,15 @@ const NodeCheckPage = () => {
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
           <Button
             size="small"
-            variant="outlined"
-            startIcon={
-              loading ? <CircularProgress size={14} /> : <ScienceOutlined />
-            }
-            disabled={loading || running}
-            onClick={loadNodes}
-          >
-            读取节点
-          </Button>
-          <Button
-            size="small"
             variant="contained"
             startIcon={
-              running ? <CircularProgress size={14} /> : <PlayArrowRounded />
+              running || loading ? (
+                <CircularProgress size={14} />
+              ) : (
+                <PlayArrowRounded />
+              )
             }
-            disabled={running || !nodes.length}
+            disabled={running}
             onClick={startScan}
           >
             开始检测
@@ -386,6 +442,20 @@ const NodeCheckPage = () => {
         </Typography>
         <Button
           size="small"
+          startIcon={<ScienceOutlined />}
+          onClick={() => {
+            fetchNodes()
+              .then((list) =>
+                showNotice.success(`已刷新 ${list.length} 个节点`),
+              )
+              .catch((error: any) => showNotice.error('读取节点失败', error))
+          }}
+          disabled={running || loading}
+        >
+          刷新节点
+        </Button>
+        <Button
+          size="small"
           onClick={clearResults}
           disabled={running || !Object.keys(probes).length}
         >
@@ -411,7 +481,7 @@ const NodeCheckPage = () => {
         {!visible.length && (
           <Box sx={{ py: 6, textAlign: 'center', color: 'text.secondary' }}>
             <Typography variant="body2">
-              点「读取节点」加载当前订阅节点，再「开始检测」。上次结果会保留，
+              点「开始检测」会自动读取当前订阅节点。上次结果会保留，
               直到你重新检测或点「清空结果」。
             </Typography>
             <Typography variant="caption">
