@@ -9,7 +9,7 @@ Google 跳转到 `google.com.hk` 会单独记录，仅香港节点可接受该�
 带测速时测试所有节点，采样量可选 5/10/20 MB。
 
 手动「应用分组」按当前排序写入地区组。组顺序为纯净、美国、台湾、新加坡、
-日本、香港、多国、俄罗斯、Claude、全部节点。纯净和 Claude 仅引用美国、台湾、
+日本、香港、多国、俄罗斯、Claude、Google、全部节点。纯净、Claude 和 Google 仅引用美国、台湾、
 新加坡、日本及多国。全部节点随订阅更新，并过滤订阅信息条目。所有专用组都是手选组。
 
 ## 新增文件（上游不存在，rebase 不会冲突）
@@ -19,6 +19,7 @@ Google 跳转到 `google.com.hk` 会单独记录，仅香港节点可接受该�
 | `crates/clash-verge-nodecheck/` | 探测与判定逻辑（reqwest + rustls，手动跟随跳转，32 KiB 采样） |
 | `src-tauri/src/cmd/nodecheck.rs` | 启动检测、查询或清空报告、写入分组 |
 | `src-tauri/src/feat/nodecheck.rs` | 地区分组、旧分组迁移及分组扩展写入 |
+| `src-tauri/src/feat/nodecheck/google.rs` | Google 服务分流规则，在订阅脚本执行后加入运行配置 |
 | `src-tauri/src/feat/nodecheck/scan.rs` | 独立 Mihomo 进程、回环测试入口及后台扫描状态 |
 | `src/pages/nodecheck.tsx` | 「节点体检」页面 |
 | `src-tauri/tauri.local.conf.json` | 构建期覆盖：关闭 updater 产物、把更新地址指向本 fork |
@@ -61,7 +62,9 @@ bash scripts/local/build.sh
   回到原订阅才能写入旧报告。
 - 分组结果保存在当前订阅的「分组」扩展。应用时保留无关扩展条目，订阅刷新不会写回检测名单。
   当订阅移除已通过的节点时，运行中的组只显示仍可用的节点。
-- 地区组与节点同名时，运行配置给该组加「体检」后缀，保留原始节点名和已保存的候选名单。
+- 地区组或 Google 组与节点同名时，运行配置给该组加「体检」后缀，保留原始节点名和已保存的候选名单。
+- Google 分流使用现有 GeoSite 数据，补充 Antigravity 更新服务和 Google 专用地址。
+  规则放在 Claude 专用规则之后、订阅通用规则之前。
 - 空地区组使用 Mihomo 的 REJECT 兜底。纯净和 Claude 仍保留完整的五个地区组。
 - 本地构建固定服务 IPC 2.7.7，与这台 Mac 上现有守护进程匹配。
 - 本地构建关闭官方 updater 产物，更新地址配置在 `tauri.local.conf.json`。

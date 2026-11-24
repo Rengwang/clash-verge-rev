@@ -1,3 +1,4 @@
+mod google;
 mod scan;
 
 use std::collections::{HashMap, HashSet};
@@ -13,9 +14,11 @@ pub use scan::{ScanSnapshot, clear_scan, scan_snapshot, start_scan};
 
 const GROUP_PURE: &str = "🌟 纯净节点";
 const GROUP_CLAUDE: &str = "Claude Code";
+const GROUP_GOOGLE: &str = "Google";
 const GROUP_ALL: &str = "⚡ 全部节点";
 const REGION_GROUPS: [&str; 7] = ["美国", "台湾", "新加坡", "日本", "香港", "多国", "俄罗斯"];
 const CLEAN_REGIONS: [&str; 5] = ["美国", "台湾", "新加坡", "日本", "多国"];
+const REGIONAL_SELECTORS: [&str; 3] = [GROUP_PURE, GROUP_CLAUDE, GROUP_GOOGLE];
 const MULTI_COUNTRIES: [&str; 8] = ["GB", "CA", "ES", "IN", "TR", "IT", "NL", "DE"];
 const METADATA_FILTER: &str = r"(?i)^[^A-Za-z0-9\p{Han}]*(?:剩余流量|已用流量|总流量|距离下次重置剩余|下次重置|套餐到期|到期时间|订阅到期|重置时间|官网|官方频道|官方群|跳转域名|traffic remaining|expires?|expiry)(?:\s*[:：]|$)|请勿连接|请勿选择";
 const EXCLUDED_TYPES: &str = "Direct|Reject|RejectDrop|Compatible|Pass|PassRule|Dns";
@@ -46,14 +49,14 @@ fn group_name(group: &Value) -> Option<&str> {
 }
 
 fn is_saved_group(name: &str) -> bool {
-    matches!(name, GROUP_PURE | GROUP_CLAUDE | GROUP_ALL) || REGION_GROUPS.contains(&name)
+    REGIONAL_SELECTORS.contains(&name) || name == GROUP_ALL || REGION_GROUPS.contains(&name)
 }
 
 const REGION_ALIAS_SUFFIX: &str = "（体检）";
 
 pub(super) fn is_nodecheck_group(name: &str) -> bool {
     is_saved_group(name)
-        || REGION_GROUPS.iter().any(|region| {
+        || aliasable_groups().any(|region| {
             name.strip_prefix(region)
                 .and_then(|suffix| suffix.strip_prefix(REGION_ALIAS_SUFFIX))
                 .is_some_and(|index| {
@@ -62,7 +65,11 @@ pub(super) fn is_nodecheck_group(name: &str) -> bool {
         })
 }
 
-fn runtime_region_names(config: &Mapping) -> HashMap<&'static str, String> {
+fn aliasable_groups() -> impl Iterator<Item = &'static str> {
+    REGION_GROUPS.into_iter().chain([GROUP_GOOGLE])
+}
+
+fn runtime_group_names(config: &Mapping) -> HashMap<&'static str, String> {
     let proxies = config
         .get("proxies")
         .and_then(Value::as_sequence)
@@ -85,8 +92,7 @@ fn runtime_region_names(config: &Mapping) -> HashMap<&'static str, String> {
     let mut occupied: HashSet<_> = collisions.iter().copied().map(str::to_owned).collect();
     occupied.extend(group_names.map(str::to_owned));
 
-    REGION_GROUPS
-        .into_iter()
+    aliasable_groups()
         .map(|region| {
             if !collisions.contains(region) {
                 return (region, region.to_owned());
@@ -275,7 +281,13 @@ fn plan_groups(entries: &[VettedNode], available: &HashMap<String, Option<String
         });
         planned.push(Value::Mapping(region_group(name, &nodes, available)));
     }
-    planned.push(Value::Mapping(selector(GROUP_CLAUDE, CLEAN_REGIONS.map(key))));
+    for name in [GROUP_CLAUDE, GROUP_GOOGLE] {
+        planned.push(Value::Mapping(selector(name, CLEAN_REGIONS.map(key))));
+    }
+    summaries.push(GroupSummary {
+        name: GROUP_GOOGLE.into(),
+        members: CLEAN_REGIONS.len(),
+    });
     planned.push(Value::Mapping(all_nodes_group()));
     (planned, summaries)
 }
@@ -313,15 +325,20 @@ pub(crate) fn overlay_nodecheck_groups(config: &mut Mapping, saved: &[Value]) ->
     }
 
     // Names in the extension identify regions. Only the effective group name changes on a collision.
-    let aliases = runtime_region_names(config);
+    let aliases = runtime_group_names(config);
     for (region, group) in REGION_GROUPS.iter().zip(&mut groups[1..=REGION_GROUPS.len()]) {
         if let Some(group) = group.as_mapping_mut() {
             group.insert(key("name"), key(&aliases[region]));
         }
     }
     let parents = CLEAN_REGIONS.map(|region| key(&aliases[region]));
-    groups[0] = Value::Mapping(selector(GROUP_PURE, parents.clone()));
-    groups[REGION_GROUPS.len() + 1] = Value::Mapping(selector(GROUP_CLAUDE, parents));
+    let google_name = &aliases[GROUP_GOOGLE];
+    for group in &mut groups {
+        if let Some(name) = group_name(group).filter(|name| REGIONAL_SELECTORS.contains(name)) {
+            let name = if name == GROUP_GOOGLE { google_name } else { name };
+            *group = Value::Mapping(selector(name, parents.clone()));
+        }
+    }
 
     let original = config.remove("proxy-groups");
     if let Some(Value::Sequence(original)) = original {
@@ -332,7 +349,8 @@ pub(crate) fn overlay_nodecheck_groups(config: &mut Mapping, saved: &[Value]) ->
         );
     }
     config.insert(key("proxy-groups"), Value::Sequence(groups));
-    aliases.into_values().collect()
+    google::apply_rules(config, google_name);
+    REGION_GROUPS.map(|region| aliases[region].clone()).into()
 }
 
 pub(crate) fn allow_empty_nodecheck_groups(config: &mut Mapping, regions: &[String]) {
@@ -417,7 +435,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn same_name_node_keeps_its_place_and_both_selectors_use_the_region_alias() -> Result<()> {
+    fn same_name_nodes_keep_their_names_and_selectors_use_the_region_alias() -> Result<()> {
         let original: Mapping = serde_yaml_ng::from_str(
             r"
 proxies:
@@ -425,6 +443,7 @@ proxies:
   - {name: 台湾（体检）, type: ss}
   - {name: 台湾 B, type: ss}
   - {name: 香港, type: ss}
+  - {name: Google, type: ss}
 proxy-groups:
   - {name: 台湾（体检） 2, type: select, proxies: [台湾]}
 ",
@@ -457,10 +476,13 @@ proxy-groups:
         );
         assert_eq!(rendered[0]["proxies"][1], key("台湾（体检） 3"));
         assert_eq!(rendered[8]["proxies"], rendered[0]["proxies"]);
+        assert_eq!(rendered[9]["proxies"], rendered[8]["proxies"]);
+        assert_eq!(group_name(&rendered[9]), Some("Google（体检）"));
+        assert_eq!(runtime["rules"][0], key("GEOSITE,google,Google（体检）"));
         assert_eq!(group_name(&rendered[5]), Some("香港（体检）"));
         assert_eq!(rendered[5]["filter"], key("(?!)"));
-        assert_eq!(group_name(&rendered[10]), Some("台湾（体检） 2"));
-        assert_eq!(rendered[10]["proxies"][0], key("台湾"));
+        assert_eq!(group_name(&rendered[11]), Some("台湾（体检） 2"));
+        assert_eq!(rendered[11]["proxies"][0], key("台湾"));
         Ok(())
     }
 
@@ -517,11 +539,14 @@ proxy-groups:
                 "多国",
                 "俄罗斯",
                 GROUP_CLAUDE,
+                GROUP_GOOGLE,
                 GROUP_ALL,
                 "custom"
             ],
         );
         assert_eq!(members(0), members(8));
+        assert_eq!(members(8), members(9));
+        assert_eq!(group_name(&saved[9]), Some(GROUP_GOOGLE));
         assert_eq!(members(0), Some(Value::Sequence(CLEAN_REGIONS.map(key).into())));
         assert_eq!(
             members(1),
@@ -530,7 +555,7 @@ proxy-groups:
         assert_eq!(members(5), Some(Value::Sequence(vec![key("US exit HK")])));
         assert_eq!(members(6), Some(Value::Sequence(vec![key("🇨🇦 Toronto")])));
         assert_eq!(members(7), Some(Value::Sequence(vec![key("🇷🇺 Moscow")])));
-        assert_eq!(groups[9].get("include-all"), Some(&Value::Bool(true)));
+        assert_eq!(groups[10].get("include-all"), Some(&Value::Bool(true)));
         assert_eq!(extension["delete"], Value::Sequence(vec![key("old")]));
         assert_eq!(group_name(&extension["append"][0]), Some("also-custom"));
         Ok(())
