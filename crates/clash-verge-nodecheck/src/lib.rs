@@ -199,7 +199,10 @@ fn is_google_host(host: &str) -> bool {
     rest.split('.').all(|part| !part.is_empty() && part.len() <= 3)
 }
 
-/// True when the node name advertises Hong Kong.
+/// True when the node name (or its measured exit) advertises Hong Kong.
+///
+/// Hong Kong nodes are not excluded any more: they land on `google.com.hk` legitimately, so the
+/// caller uses this only to decide whether that redirect is expected.
 pub fn looks_hong_kong(node: &str, exit_country: Option<&str>) -> bool {
     if exit_country == Some("HK") {
         return true;
@@ -231,7 +234,7 @@ async fn read_sample(response: &mut reqwest::Response) -> (BytesMut, Option<Stri
 }
 
 /// Walk one URL from the given node entry and classify what came back.
-async fn probe(client: &Client, service: Service, timeout: Duration) -> Outcome {
+async fn probe(client: &Client, service: Service, timeout: Duration, allow_hk: bool) -> Outcome {
     let start = Instant::now();
     let mut chain: Vec<Hop> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -343,6 +346,7 @@ async fn probe(client: &Client, service: Service, timeout: Duration) -> Outcome 
             response.headers(),
             &chain,
             error.is_some(),
+            allow_hk,
         );
         break;
     }
@@ -377,6 +381,7 @@ async fn probe(client: &Client, service: Service, timeout: Duration) -> Outcome 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn classify(
     service: Service,
     url: &str,
@@ -385,6 +390,7 @@ fn classify(
     headers: &reqwest::header::HeaderMap,
     chain: &[Hop],
     truncated: bool,
+    allow_hk: bool,
 ) -> ProbeStatus {
     let text = String::from_utf8_lossy(body).to_ascii_lowercase();
     let host = host_of(url);
@@ -425,6 +431,10 @@ fn classify(
                 return ProbeStatus::JsRequired;
             }
             if chain.iter().any(|hop| domain_is(&host_of(&hop.url), "google.com.hk")) {
+                // A Hong Kong exit is expected to answer on the .hk domain.
+                if allow_hk && domain_is(&host, "google.com.hk") {
+                    return ProbeStatus::GoogleOk;
+                }
                 return ProbeStatus::HkRedirect;
             }
             if chain.iter().any(|hop| domain_is(&host_of(&hop.url), "google.cn")) {
@@ -601,19 +611,21 @@ pub async fn probe_node(
         return probe_result;
     };
 
+    let hong_kong = looks_hong_kong(
+        node,
+        probe_result.exit_ip.as_ref().and_then(|ip| ip.country.as_deref()),
+    );
     let (google, github) = tokio::join!(
-        probe(&client, Service::Google, timeout),
-        probe(&client, Service::GitHub, timeout)
+        probe(&client, Service::Google, timeout, hong_kong),
+        probe(&client, Service::GitHub, timeout, hong_kong)
     );
 
     if with_exit_ip {
         probe_result.exit_ip = Some(read_exit_ip(&client, Duration::from_secs(4)).await);
     }
 
-    let is_hk = looks_hong_kong(node, probe_result.exit_ip.as_ref().and_then(|ip| ip.country.as_deref()));
-    let hk_domain = google.observed_hk_domain || github.observed_hk_domain;
     probe_result.candidate =
-        google.status == ProbeStatus::GoogleOk && github.status == ProbeStatus::GithubOk && !hk_domain && !is_hk;
+        google.status == ProbeStatus::GoogleOk && github.status == ProbeStatus::GithubOk;
     probe_result.rank_key_ms = probe_result.candidate.then_some(google.header_ms.unwrap_or(u64::MAX));
 
     // Only nodes worth recommending are worth the bandwidth.
@@ -716,6 +728,7 @@ mod tests {
             b"",
             &headers,
             &[],
+            false,
             false,
         );
         assert_eq!(status, ProbeStatus::CaptchaOrRateLimit);
