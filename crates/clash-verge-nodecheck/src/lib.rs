@@ -611,10 +611,7 @@ pub async fn probe_node(
         return probe_result;
     };
 
-    let hong_kong = looks_hong_kong(
-        node,
-        probe_result.exit_ip.as_ref().and_then(|ip| ip.country.as_deref()),
-    );
+    let hong_kong = looks_hong_kong(node, probe_result.exit_ip.as_ref().and_then(|ip| ip.country.as_deref()));
     let (google, github) = tokio::join!(
         probe(&client, Service::Google, timeout, hong_kong),
         probe(&client, Service::GitHub, timeout, hong_kong)
@@ -624,8 +621,7 @@ pub async fn probe_node(
         probe_result.exit_ip = Some(read_exit_ip(&client, Duration::from_secs(4)).await);
     }
 
-    probe_result.candidate =
-        google.status == ProbeStatus::GoogleOk && github.status == ProbeStatus::GithubOk;
+    probe_result.candidate = google.status == ProbeStatus::GoogleOk && github.status == ProbeStatus::GithubOk;
     probe_result.rank_key_ms = probe_result.candidate.then_some(google.header_ms.unwrap_or(u64::MAX));
 
     // Only nodes worth recommending are worth the bandwidth.

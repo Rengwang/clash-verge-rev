@@ -184,9 +184,46 @@ export const commands = {
     }),
   checkMediaUnlockItem: (name: string) =>
     __TAURI_INVOKE<UnlockItem_Serialize>('check_media_unlock_item', { name }),
+  getNodecheckNodes: () => __TAURI_INVOKE<string[]>('get_nodecheck_nodes'),
+  /**  Start a backend-owned scan. The page may leave and re-attach at any time. */
+  startNodeScan: (
+    nodes: string[],
+    timeoutMs: number,
+    withExitIp: boolean,
+    speedLimitBytes: number | null,
+  ) =>
+    __TAURI_INVOKE<null>('start_node_scan', {
+      nodes,
+      timeoutMs,
+      withExitIp,
+      speedLimitBytes,
+    }),
+  getNodeScanState: () =>
+    __TAURI_INVOKE<ScanSnapshot_Serialize>('get_node_scan_state'),
+  applyNodeGroups: (nodes: VettedNode_Deserialize[]) =>
+    __TAURI_INVOKE<ApplyOutcome_Serialize>('apply_node_groups', { nodes }),
 }
 
 /* Types */
+/**  Result of writing the recommendation into the profile. */
+export type ApplyOutcome = ApplyOutcome_Serialize | ApplyOutcome_Deserialize
+
+/**  Result of writing the recommendation into the profile. */
+export type ApplyOutcome_Deserialize = {
+  applied: number
+  persisted: boolean
+  note?: string | null
+  groups: GroupSummary[]
+}
+
+/**  Result of writing the recommendation into the profile. */
+export type ApplyOutcome_Serialize = {
+  applied: number
+  persisted: boolean
+  note: string | null
+  groups: GroupSummary[]
+}
+
 export type AutoProxy = {
   enable: boolean
   url: string
@@ -295,12 +332,56 @@ export type DownloadEvent_Serialize =
     }
   | { event: 'Finished' }
 
+/**  Exit address as reported by a third party IP service. */
+export type ExitIp = ExitIp_Serialize | ExitIp_Deserialize
+
+/**  Exit address as reported by a third party IP service. */
+export type ExitIp_Deserialize = {
+  ip?: string | null
+  country?: string | null
+  asn?: string | null
+  org?: string | null
+  error?: string | null
+}
+
+/**  Exit address as reported by a third party IP service. */
+export type ExitIp_Serialize = {
+  ip: string | null
+  country: string | null
+  asn: string | null
+  org: string | null
+  error: string | null
+}
+
 /**  Operation associated with a pending failure. */
 export type FailedOperation =
   | 'systemProxyEnable'
   | 'systemProxyDisable'
   | 'systemProxyRestore'
   | 'systemProxyGuard'
+
+/**  Members written per group. */
+export type GroupSummary = {
+  name: string
+  members: number
+}
+
+/**  One redirect hop. */
+export type Hop = Hop_Serialize | Hop_Deserialize
+
+/**  One redirect hop. */
+export type Hop_Deserialize = {
+  url: string
+  httpCode: number
+  location?: string | null
+}
+
+/**  One redirect hop. */
+export type Hop_Serialize = {
+  url: string
+  httpCode: number
+  location: string | null
+}
 
 /**  Define the `profiles.yaml` schema */
 export type IProfiles = IProfiles_Serialize | IProfiles_Deserialize
@@ -609,6 +690,33 @@ export type NetworkInterfaceView_Serialize = {
   mac_addr: string | null
 }
 
+/**  Everything known about one node after a scan. */
+export type NodeProbe = NodeProbe_Serialize | NodeProbe_Deserialize
+
+/**  Everything known about one node after a scan. */
+export type NodeProbe_Deserialize = {
+  node: string
+  google?: Outcome_Deserialize | null
+  github?: Outcome_Deserialize | null
+  exitIp?: ExitIp_Deserialize | null
+  speed?: SpeedResult_Deserialize | null
+  candidate: boolean
+  /**  Sort key for the latency ranking: Google header latency. */
+  rankKeyMs?: number | null
+}
+
+/**  Everything known about one node after a scan. */
+export type NodeProbe_Serialize = {
+  node: string
+  google: Outcome_Serialize | null
+  github: Outcome_Serialize | null
+  exitIp: ExitIp_Serialize | null
+  speed: SpeedResult_Serialize | null
+  candidate: boolean
+  /**  Sort key for the latency ranking: Google header latency. */
+  rankKeyMs: number | null
+}
+
 export type NoticeStatus =
   | 'info'
   | 'import_sub_url::ok'
@@ -644,6 +752,39 @@ export type NoticeStatus =
   | 'config_core::change_error'
   | 'mixed_port::fallback'
   | 'mixed_port::fallback_error'
+
+/**  The classified result of one URL walked from one node. */
+export type Outcome = Outcome_Serialize | Outcome_Deserialize
+
+/**  The classified result of one URL walked from one node. */
+export type Outcome_Deserialize = {
+  status: ProbeStatus
+  reason: string
+  httpCode?: number | null
+  finalUrl: string
+  headerMs?: number | null
+  totalMs: number
+  sampleBytes: number
+  chain: Hop_Deserialize[]
+  observedHkDomain: boolean
+  observedCnDomain: boolean
+  error?: string | null
+}
+
+/**  The classified result of one URL walked from one node. */
+export type Outcome_Serialize = {
+  status: ProbeStatus
+  reason: string
+  httpCode: number | null
+  finalUrl: string
+  headerMs: number | null
+  totalMs: number
+  sampleBytes: number
+  chain: Hop_Serialize[]
+  observedHkDomain: boolean
+  observedCnDomain: boolean
+  error: string | null
+}
 
 export type PendingAction =
   | 'install'
@@ -776,6 +917,26 @@ export type PrfSelected_Serialize = {
   name: string | null
   now: string | null
 }
+
+/**  A single classified observation. */
+export type ProbeStatus =
+  | 'GOOGLE_OK'
+  | 'GITHUB_OK'
+  | 'HK_REDIRECT'
+  | 'CN_REDIRECT'
+  | 'CAPTCHA_OR_RATE_LIMIT'
+  | 'BLOCKED'
+  | 'CONSENT'
+  | 'LOGIN'
+  | 'JS_REQUIRED'
+  | 'REGIONAL_DOMAIN'
+  | 'UNEXPECTED_REDIRECT'
+  | 'HTTP_ERROR'
+  | 'REDIRECT_ERROR'
+  | 'TLS_ERROR'
+  | 'TIMEOUT'
+  | 'NETWORK_ERROR'
+  | 'UNKNOWN'
 
 export type ProfileCreate = ProfileCreate_Serialize | ProfileCreate_Deserialize
 
@@ -1030,6 +1191,29 @@ export type SaveProxyPortsOutcome =
   | { status: 'saved' }
   | { status: 'conflict'; port: number; transport: ListenerTransport }
 
+/**  A scan the page can re-attach to at any time. */
+export type ScanSnapshot = ScanSnapshot_Serialize | ScanSnapshot_Deserialize
+
+/**  A scan the page can re-attach to at any time. */
+export type ScanSnapshot_Deserialize = {
+  running: boolean
+  total: number
+  done: number
+  startedAt: number
+  probes: NodeProbe_Deserialize[]
+  error?: string | null
+}
+
+/**  A scan the page can re-attach to at any time. */
+export type ScanSnapshot_Serialize = {
+  running: boolean
+  total: number
+  done: number
+  startedAt: number
+  probes: NodeProbe_Serialize[]
+  error: string | null
+}
+
 /**  Why the Service was unavailable when the core fell back to Sidecar. */
 export type ServiceFallbackNotice =
   | { kind: 'unavailable' }
@@ -1062,6 +1246,29 @@ export type SidecarFailureSnapshot_Deserialize = {
 export type SidecarFailureSnapshot_Serialize = {
   revision: number
   detail: string | null
+}
+
+/**  Measured download throughput through one node. */
+export type SpeedResult = SpeedResult_Serialize | SpeedResult_Deserialize
+
+/**  Measured download throughput through one node. */
+export type SpeedResult_Deserialize = {
+  /**  Megabytes per second (1 MB = 1024 × 1024 bytes). */
+  mbps: number | null
+  bytes: number
+  elapsedMs: number
+  firstByteMs?: number | null
+  error?: string | null
+}
+
+/**  Measured download throughput through one node. */
+export type SpeedResult_Serialize = {
+  /**  Megabytes per second (1 MB = 1024 × 1024 bytes). */
+  mbps: number | null
+  bytes: number
+  elapsedMs: number
+  firstByteMs: number | null
+  error: string | null
 }
 
 export type SystemInfo = {
@@ -1145,6 +1352,21 @@ export type VergeEventPayloads_Serialize = {
   'profile-update-completed': ProfileUpdatePayload
   'verge://run-state-changed': RunStateView_Serialize
   'verge://pending-failures-changed': null
+}
+
+/**  One node the page judged clean, with the exit region it reported. */
+export type VettedNode = VettedNode_Serialize | VettedNode_Deserialize
+
+/**  One node the page judged clean, with the exit region it reported. */
+export type VettedNode_Deserialize = {
+  node: string
+  country?: string | null
+}
+
+/**  One node the page judged clean, with the exit region it reported. */
+export type VettedNode_Serialize = {
+  node: string
+  country: string | null
 }
 
 export type WebDavFile = {

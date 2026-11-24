@@ -53,6 +53,14 @@ export const navItems: NavigationItem[] = [
     Component: ProfilePage,
   },
   {
+    ...navigationItems.nodecheck,
+    icon: [
+      <ScienceOutlinedIcon key="mui" />,
+      <ScienceOutlinedIcon key="svg" />,
+    ],
+    Component: NodeCheckPage,
+  },
+  {
     ...navigationItems.connections,
     icon: [<LanguageOutlinedIcon key="mui" />, <ConnectionsSvg key="svg" />],
     Component: ConnectionsPage,
@@ -71,14 +79,6 @@ export const navItems: NavigationItem[] = [
     ...navigationItems.unlock,
     icon: [<LockOpenOutlinedIcon key="mui" />, <UnlockSvg key="svg" />],
     Component: UnlockPage,
-  },
-  {
-    ...navigationItems.nodecheck,
-    icon: [
-      <ScienceOutlinedIcon key="mui" />,
-      <ScienceOutlinedIcon key="svg" />,
-    ],
-    Component: NodeCheckPage,
   },
   {
     ...navigationItems.settings,

@@ -25,13 +25,14 @@ import {
   Tooltip,
   Typography,
 } from '@mui/material'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { BasePage } from '@/components/base'
 import {
-  applyPureGroup,
+  applyNodeGroups,
+  getNodeScanState,
   getNodecheckNodes,
-  scanNodeHealth,
+  startNodeScan,
   type NodeProbe,
   type ProbeStatus,
 } from '@/services/cmds'
@@ -208,6 +209,52 @@ const NodeCheckPage = () => {
       .catch((error) => console.error('预读节点失败', error))
   }, [probes])
 
+  // Attach to the backend scan: it keeps running while this page is unmounted.
+  const sawRunningRef = useRef(false)
+  const syncScan = useCallback(async () => {
+    try {
+      const snapshot = await getNodeScanState()
+      if (snapshot.probes.length) {
+        setProbes(
+          Object.fromEntries(
+            snapshot.probes.map((probe) => [probe.node, probe]),
+          ),
+        )
+        setSavedAt(snapshot.startedAt || null)
+        setDone(snapshot.done)
+        setTotal(snapshot.total)
+      }
+      setRunning(snapshot.running)
+      if (snapshot.running) {
+        sawRunningRef.current = true
+        return
+      }
+      if (sawRunningRef.current) {
+        sawRunningRef.current = false
+        if (snapshot.error) {
+          showNotice.error('检测中断', snapshot.error)
+        } else {
+          showNotice.success('检测完成')
+        }
+      }
+    } catch (error) {
+      console.error('读取检测状态失败', error)
+    }
+  }, [])
+
+  useEffect(() => {
+    void syncScan()
+  }, [syncScan])
+
+  // Poll while the backend reports a running scan; it survives page switches.
+  useEffect(() => {
+    if (!running) return
+    const timer = window.setInterval(() => {
+      void syncScan()
+    }, 1500)
+    return () => window.clearInterval(timer)
+  }, [running, syncScan])
+
   const visible = useMemo(() => {
     const keyword = filter.trim().toLowerCase()
     const matches = keyword
@@ -266,7 +313,6 @@ const NodeCheckPage = () => {
       return
     }
 
-    setRunning(true)
     setProbes({})
     setSavedAt(null)
     try {
@@ -279,41 +325,38 @@ const NodeCheckPage = () => {
 
     try {
       const speedLimitBytes = speedEnabled ? speedLimitMb * 1024 * 1024 : null
-      await scanNodeHealth(
-        targets,
-        timeoutMs,
-        withExitIp,
-        speedLimitBytes,
-        (probe) => {
-          setProbes((previous) => ({ ...previous, [probe.node]: probe }))
-          setDone((value) => value + 1)
-        },
-      )
-      showNotice.success('检测完成')
+      await startNodeScan(targets, timeoutMs, withExitIp, speedLimitBytes)
+      setRunning(true)
     } catch (error: any) {
-      showNotice.error('检测失败', error)
-    } finally {
-      setRunning(false)
+      showNotice.error('检测启动失败', error)
     }
   }
 
   const applyGroup = async () => {
     if (!candidates.length) {
-      showNotice.error('没有符合条件的节点，保留现有分组')
+      showNotice.error('没有通过检测的节点，保留现有分组')
       return
     }
     setApplying(true)
     try {
-      const outcome = await applyPureGroup(candidates)
+      const outcome = await applyNodeGroups(
+        candidates.map((node) => ({
+          node,
+          country: probes[node]?.exitIp?.country ?? null,
+        })),
+      )
+      const summary = outcome.groups
+        .filter((group) => group.members > 0 || group.name === '⚡ 全部节点')
+        .map((group) =>
+          group.name === '⚡ 全部节点'
+            ? group.name
+            : `${group.name} ${group.members}`,
+        )
+        .join(' · ')
       if (outcome.persisted) {
-        showNotice.success(
-          `已写入「🌟 纯净节点」，共 ${outcome.applied} 个节点`,
-        )
+        showNotice.success('节点组已写入', summary)
       } else {
-        showNotice.warning(
-          `已生效 ${outcome.applied} 个节点，但未持久化`,
-          outcome.note ?? '',
-        )
+        showNotice.warning('只写入了本次运行', outcome.note ?? summary)
       }
     } catch (error: any) {
       showNotice.error('写入分组失败', error)

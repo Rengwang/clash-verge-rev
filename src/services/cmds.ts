@@ -8,10 +8,11 @@ import { commands } from './bindings'
 import type {
   ApplyOutcome,
   DownloadEvent,
+  ScanSnapshot,
+  VettedNode,
   JsonValue,
   ListenerProbe,
   ProxyPortSettings,
-  NodeProbe,
   UnlockItem,
   ProxyViewV1_Serialize as ProxyViewV1,
   ProfileSelection,
@@ -509,35 +510,35 @@ export async function checkMediaUnlockItem(name: string) {
 export type {
   ApplyOutcome,
   ExitIp,
+  GroupSummary,
   Hop,
   NodeProbe,
   Outcome,
   ProbeStatus,
+  ScanSnapshot,
+  VettedNode,
 } from './bindings'
 
-/** Per-node Google / GitHub health scan, fed by a streaming channel. */
-export async function scanNodeHealth(
+/** Start a backend-owned scan; results arrive as `nodecheck://probe` events. */
+export async function startNodeScan(
   nodes: string[],
   timeoutMs: number,
   withExitIp: boolean,
   speedLimitBytes: number | null,
-  onComplete: (probe: NodeProbe) => void,
-): Promise<NodeProbe[]> {
-  const channel = new Channel<NodeProbe>()
-  channel.onmessage = onComplete
-  return commands.scanNodeHealth(
-    nodes,
-    timeoutMs,
-    withExitIp,
-    speedLimitBytes,
-    channel,
-  )
+): Promise<void> {
+  await commands.startNodeScan(nodes, timeoutMs, withExitIp, speedLimitBytes)
+}
+
+export async function getNodeScanState(): Promise<ScanSnapshot> {
+  return commands.getNodeScanState()
 }
 
 export async function getNodecheckNodes(): Promise<string[]> {
   return commands.getNodecheckNodes()
 }
 
-export async function applyPureGroup(nodes: string[]): Promise<ApplyOutcome> {
-  return commands.applyPureGroup(nodes)
+export async function applyNodeGroups(
+  nodes: VettedNode[],
+): Promise<ApplyOutcome> {
+  return commands.applyNodeGroups(nodes)
 }

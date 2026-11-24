@@ -96,8 +96,9 @@ pub fn builder() -> tauri_specta::Builder<tauri::Wry> {
             cmd::check_media_unlock,
             cmd::check_media_unlock_item,
             cmd::get_nodecheck_nodes,
-            cmd::scan_node_health,
-            cmd::apply_pure_group,
+            cmd::start_node_scan,
+            cmd::get_node_scan_state,
+            cmd::apply_node_groups,
         ])
         .error_handling(tauri_specta::ErrorHandlingMode::Throw)
         .dangerously_cast_bigints_to_number()
