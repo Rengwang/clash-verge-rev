@@ -66,6 +66,9 @@ boa_engine = "0.22.0"
 http-body-util = "0.1.5"
 percent-encoding = "2.3.2"
 reqwest = { workspace = true }
+regex = "1"
+md-5 = "0.10"
+tempfile = "3"
 sysproxy = { git = "https://github.com/clash-verge-rev/sysproxy-rs.git", rev = "2c9d0a538052aac6e44ad413156a6e848da262b9", version = "0.7.2", features = [
   "guard",
 ] }

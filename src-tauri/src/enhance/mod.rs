@@ -884,7 +884,7 @@ pub async fn enhance(
 
     let result_map = HashMap::new();
 
-    let config = process_seq_items(config, rules_item, proxies_item, groups_item);
+    let config = process_seq_items(config, rules_item, proxies_item, Arc::clone(&groups_item));
     let exists_keys = use_keys(&config).collect::<Vec<_>>();
     let gui_tun_keys = gui_tun_keys(&clash_config);
 
@@ -931,9 +931,19 @@ pub async fn enhance(
     notify_discarded_keys(authoritative.overridden(&authoritative.fingerprints, &authoritative.current(&config)));
     let config = authoritative.enforce(config);
     let config = ensure_tun_default_mtu(config);
-    let config = ensure_lan_bind_address(config);
+    let mut config = ensure_lan_bind_address(config);
 
-    let config = cleanup_proxy_groups(config);
+    let nodecheck_groups = match &groups_item.data {
+        ChainType::Groups(groups) if !profile_uid.is_empty() => Some(&groups.prepend),
+        _ => None,
+    };
+    if let Some(groups) = nodecheck_groups {
+        crate::feat::overlay_nodecheck_groups(&mut config, groups);
+    }
+    let mut config = cleanup_proxy_groups(config);
+    if nodecheck_groups.is_some() {
+        crate::feat::allow_empty_nodecheck_groups(&mut config);
+    }
     let config = use_sort(config);
 
     let mut exists_keys_set = HashSet::new();

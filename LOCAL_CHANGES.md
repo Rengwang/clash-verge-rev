@@ -4,22 +4,22 @@
 
 ## 功能：节点体检（Node Check）
 
-逐节点检测 Google / GitHub 可达性、跳转地区与出口 IP，并把同时通过的节点写成
-`🌟 纯净节点` 选择组，插到 `Google` 组首位。
+对当前订阅的有效节点逐一检测 Google、GitHub、出口地区、延迟及可选的下载速度。
+Google 跳转到 `google.com.hk` 会单独记录，仅香港节点可接受该跳转。
+带测速时测试所有节点，采样量可选 5/10/20 MB。
 
-判定与 `check_google_nodes.py` 一致：
-`Google 不跳香港域名` + `GitHub 正常响应` + `非香港出口` → 候选。
-
-排序可按延迟（Google 响应头耗时）或按网速（候选节点下载实测 MB/s，5/10/20 MB 可选，
-默认 10 MB，Cloudflare 优先、Cachefly 兜底）。测速只对候选节点执行，避免浪费流量。
+手动「应用分组」按当前排序写入地区组。组顺序为纯净、美国、台湾、新加坡、
+日本、香港、多国、俄罗斯、Claude、全部节点。纯净和 Claude 仅引用美国、台湾、
+新加坡、日本及多国。全部节点随订阅更新，并过滤订阅信息条目。所有专用组都是手选组。
 
 ## 新增文件（上游不存在，rebase 不会冲突）
 
 | 文件 | 作用 |
 |---|---|
 | `crates/clash-verge-nodecheck/` | 探测与判定逻辑（reqwest + rustls，手动跟随跳转，32 KiB 采样） |
-| `src-tauri/src/cmd/nodecheck.rs` | 三个命令：`get_nodecheck_nodes` / `scan_node_health` / `apply_pure_group` |
-| `src-tauri/src/feat/nodecheck.rs` | 注入回环 listener → 重载内核 → 并发探测 → 还原配置与选择 |
+| `src-tauri/src/cmd/nodecheck.rs` | 启动检测、查询或清空报告、写入分组 |
+| `src-tauri/src/feat/nodecheck.rs` | 地区分组、旧分组迁移及分组扩展写入 |
+| `src-tauri/src/feat/nodecheck/scan.rs` | 独立 Mihomo 进程、回环测试入口及后台扫描状态 |
 | `src/pages/nodecheck.tsx` | 「节点体检」页面 |
 | `src-tauri/tauri.local.conf.json` | 构建期覆盖：关闭 updater 产物、把更新地址指向本 fork |
 | `scripts/local/build.sh` | 带覆盖配置的本地构建脚本 |
@@ -33,10 +33,12 @@
 | `src-tauri/Cargo.toml` | 依赖加 1 行 |
 | `src-tauri/src/feat/mod.rs` | `mod nodecheck;` + `pub use nodecheck::*;` |
 | `src-tauri/src/cmd/mod.rs` | `pub mod nodecheck;` + `pub use nodecheck::*;` |
-| `src-tauri/src/ipc.rs` | `collect_commands!` 加 3 个命令 |
-| `src/pages/_navigation-meta.ts` | 加 `nodecheck` 导航项（label 直接用中文，避开 14 个语言包） |
+| `src-tauri/src/ipc.rs` | `collect_commands!` 注册体检命令 |
+| `src/pages/_navigation-meta.ts` | 将 `nodecheck` 放在订阅下方 |
 | `src/pages/_navigation.tsx` | 加图标与页面引用 |
-| `src/services/cmds.ts` | 追加 3 个封装（lint 只允许此文件引用生成的 commands） |
+| `src/services/cmds.ts` | 封装体检命令 |
+| `src-tauri/src/enhance/mod.rs` | 扩展脚本执行完后合成体检组 |
+| `src-tauri/src/cmd/save_profile.rs` | 复用扩展编辑的校验、回滚和运行配置应用流程 |
 
 `src/services/bindings.ts` 与 `src/types/generated/i18n-*.ts` 都是生成文件：
 冲突时**不要手工合并**，直接 `pnpm gen:contract && pnpm i18n:types` 重新生成即可。
@@ -53,16 +55,12 @@ bash scripts/local/build.sh
 
 `git config rerere.enabled true` 已开启，重复冲突会复用上次解法。
 
-## 已知限制
+## 运行说明
 
-1. **分组持久化依赖「分组」扩展**：当前订阅必须已绑定分组扩展（订阅 → 编辑 → 分组）。
-   未绑定时分组只在本次运行生效，页面会明确提示。
-   另需移除旧脚本扩展里自建的 `🌟 纯净节点`（它会覆盖本功能写入的顺序），
-   本机已移除 `sbt2vgWU9FLP.js` 的 `google-node-checker` 段并备份为 `*.bak-before-nodecheck-*`。
-2. **检测期间会重载内核一次**：现有连接会瞬断（与脚本行为一致），结束后自动还原配置与各选择组。
-   分组持久化写入的是**「分组」扩展**（`option.groups`，`prepend`/`delete` 语义），不是 Merge：
-   Merge 只做深合并，`prepend` 键会被忽略。
-3. **自动更新已断开**：`tauri.local.conf.json` 把 endpoint 指向本 fork。若将来要自建更新，
-   需 `pnpm tauri signer generate` 生成自己的密钥，替换 `pubkey` 并发布 `update.json`。
-4. **未公证**：本机构建是 ad-hoc 签名，自用可行，外发会被 Gatekeeper 拦。
-5. 许可：上游与本 fork 均为 GPL-3.0，对外分发需一并开源。
+- 扫描在独立的 Mihomo 进程运行，切换标签页或刷新订阅不影响扫描。切换订阅后，
+  回到原订阅才能写入旧报告。
+- 分组结果保存在当前订阅的「分组」扩展。应用时保留无关扩展条目，订阅刷新不会写回检测名单。
+  当订阅移除已通过的节点时，运行中的组只显示仍可用的节点。
+- 空地区组使用 Mihomo 的 REJECT 兜底。纯净和 Claude 仍保留完整的五个地区组。
+- 本地构建关闭官方 updater 产物，更新地址配置在 `tauri.local.conf.json`。
+  macOS 应用包用于本机安装，采用临时签名。

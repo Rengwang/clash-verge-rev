@@ -2,8 +2,7 @@
 //!
 //! Every node is probed through its own loopback entry (a mihomo `listener` bound to that node),
 //! so the requests never touch the user's selected route. Redirect chains, HTTP status and a
-//! bounded body sample are classified the same way a browser would see them: a node that answers
-//! Google with a redirect to `google.com.hk` is *not* a clean node even though HTTP works.
+//! bounded body sample classify reachability and detect Google redirects to `google.com.hk`.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -204,14 +203,16 @@ fn is_google_host(host: &str) -> bool {
 /// Hong Kong nodes are not excluded any more: they land on `google.com.hk` legitimately, so the
 /// caller uses this only to decide whether that redirect is expected.
 pub fn looks_hong_kong(node: &str, exit_country: Option<&str>) -> bool {
-    if exit_country == Some("HK") {
-        return true;
+    if let Some(country) = exit_country {
+        return country == "HK";
     }
     let lowered = node.to_ascii_lowercase();
     lowered.contains("香港")
         || node.contains("🇭🇰")
         || lowered.contains("hong kong")
         || lowered.contains("hongkong")
+        || lowered.contains("hong-kong")
+        || lowered.contains("hong_kong")
         || lowered.contains("hkg")
         || lowered
             .split(|c: char| !c.is_ascii_alphanumeric())
@@ -225,7 +226,7 @@ async fn read_sample(response: &mut reqwest::Response) -> (BytesMut, Option<Stri
             break;
         }
         match response.chunk().await {
-            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk[..chunk.len().min(SAMPLE_LIMIT - body.len())]),
             Ok(None) => break,
             Err(error) => return (body, Some(error.to_string())),
         }
@@ -234,7 +235,7 @@ async fn read_sample(response: &mut reqwest::Response) -> (BytesMut, Option<Stri
 }
 
 /// Walk one URL from the given node entry and classify what came back.
-async fn probe(client: &Client, service: Service, timeout: Duration, allow_hk: bool) -> Outcome {
+async fn probe(client: &Client, service: Service, timeout: Duration) -> Outcome {
     let start = Instant::now();
     let mut chain: Vec<Hop> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -346,7 +347,6 @@ async fn probe(client: &Client, service: Service, timeout: Duration, allow_hk: b
             response.headers(),
             &chain,
             error.is_some(),
-            allow_hk,
         );
         break;
     }
@@ -390,7 +390,6 @@ fn classify(
     headers: &reqwest::header::HeaderMap,
     chain: &[Hop],
     truncated: bool,
-    allow_hk: bool,
 ) -> ProbeStatus {
     let text = String::from_utf8_lossy(body).to_ascii_lowercase();
     let host = host_of(url);
@@ -430,18 +429,14 @@ fn classify(
             {
                 return ProbeStatus::JsRequired;
             }
-            if chain.iter().any(|hop| domain_is(&host_of(&hop.url), "google.com.hk")) {
-                // A Hong Kong exit is expected to answer on the .hk domain.
-                if allow_hk && domain_is(&host, "google.com.hk") {
-                    return ProbeStatus::GoogleOk;
-                }
-                return ProbeStatus::HkRedirect;
+            if truncated || body.is_empty() || !is_html {
+                return ProbeStatus::Unknown;
             }
             if chain.iter().any(|hop| domain_is(&host_of(&hop.url), "google.cn")) {
                 return ProbeStatus::CnRedirect;
             }
-            if truncated || body.is_empty() || !is_html {
-                return ProbeStatus::Unknown;
+            if chain.iter().any(|hop| domain_is(&host_of(&hop.url), "google.com.hk")) {
+                return ProbeStatus::HkRedirect;
             }
             if (host == "google.com" || host == "www.google.com") && matches!(path.as_str(), "" | "/" | "/search") {
                 return ProbeStatus::GoogleOk;
@@ -547,7 +542,7 @@ async fn read_speed(client: &Client, limit_bytes: u64, timeout: Duration) -> Spe
                     if first_byte_ms.is_none() {
                         first_byte_ms = Some(u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX));
                     }
-                    bytes += chunk.len() as u64;
+                    bytes += (chunk.len() as u64).min(limit_bytes - bytes);
                 }
                 Ok(None) => break,
                 Err(error) => {
@@ -574,7 +569,7 @@ async fn read_speed(client: &Client, limit_bytes: u64, timeout: Duration) -> Spe
     result
 }
 
-/// Probe one node: Google, GitHub, its exit address and (for candidates) download speed.
+/// Probe one node: Google, GitHub, its exit address and optional download speed.
 pub async fn probe_node(
     node: &str,
     port: u16,
@@ -611,21 +606,30 @@ pub async fn probe_node(
         return probe_result;
     };
 
-    let hong_kong = looks_hong_kong(node, probe_result.exit_ip.as_ref().and_then(|ip| ip.country.as_deref()));
-    let (google, github) = tokio::join!(
-        probe(&client, Service::Google, timeout, hong_kong),
-        probe(&client, Service::GitHub, timeout, hong_kong)
+    let (mut google, github, exit_ip) = tokio::join!(
+        probe(&client, Service::Google, timeout),
+        probe(&client, Service::GitHub, timeout),
+        async {
+            if with_exit_ip {
+                Some(read_exit_ip(&client, Duration::from_secs(4)).await)
+            } else {
+                None
+            }
+        },
     );
-
-    if with_exit_ip {
-        probe_result.exit_ip = Some(read_exit_ip(&client, Duration::from_secs(4)).await);
+    if google.status == ProbeStatus::HkRedirect
+        && domain_is(&host_of(&google.final_url), "google.com.hk")
+        && looks_hong_kong(node, exit_ip.as_ref().and_then(|ip| ip.country.as_deref()))
+    {
+        google.status = ProbeStatus::GoogleOk;
+        google.reason = ProbeStatus::GoogleOk.reason().to_owned();
     }
+    probe_result.exit_ip = exit_ip;
 
     probe_result.candidate = google.status == ProbeStatus::GoogleOk && github.status == ProbeStatus::GithubOk;
-    probe_result.rank_key_ms = probe_result.candidate.then_some(google.header_ms.unwrap_or(u64::MAX));
+    probe_result.rank_key_ms = google.header_ms;
 
-    // Only nodes worth recommending are worth the bandwidth.
-    if let (true, Some(limit)) = (probe_result.candidate, speed_limit) {
+    if let Some(limit) = speed_limit {
         probe_result.speed = Some(read_speed(&client, limit, Duration::from_secs(25)).await);
     }
 
@@ -670,28 +674,6 @@ where
     results
 }
 
-/// Candidate ordering shared by the UI list and the generated group.
-/// `by_speed` ranks by measured throughput (descending) and falls back to latency.
-pub fn ranked(mut probes: Vec<NodeProbe>, by_speed: bool) -> Vec<NodeProbe> {
-    probes.retain(|probe| probe.candidate);
-    if by_speed {
-        probes.sort_by(|left, right| {
-            let speed = |probe: &NodeProbe| probe.speed.as_ref().map_or(0.0, |speed| speed.mbps);
-            speed(right)
-                .partial_cmp(&speed(left))
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    left.rank_key_ms
-                        .unwrap_or(u64::MAX)
-                        .cmp(&right.rank_key_ms.unwrap_or(u64::MAX))
-                })
-        });
-    } else {
-        probes.sort_by_key(|probe| probe.rank_key_ms.unwrap_or(u64::MAX));
-    }
-    probes
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,11 +688,11 @@ mod tests {
     }
 
     #[test]
-    fn hong_kong_nodes_are_excluded() {
+    fn measured_exit_takes_priority_for_hong_kong() {
         assert!(looks_hong_kong("香港 01", None));
         assert!(looks_hong_kong("HK-01", None));
         assert!(looks_hong_kong("US-01", Some("HK")));
-        assert!(!looks_hong_kong("US-01", Some("US")));
+        assert!(!looks_hong_kong("HK-01", Some("US")));
         assert!(!looks_hong_kong("Tokyo", None));
     }
 
@@ -724,7 +706,6 @@ mod tests {
             b"",
             &headers,
             &[],
-            false,
             false,
         );
         assert_eq!(status, ProbeStatus::CaptchaOrRateLimit);

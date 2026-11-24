@@ -6,7 +6,7 @@ import { debugLog } from '@/utils/debug'
 
 import { commands } from './bindings'
 import type {
-  ApplyOutcome,
+  GroupSummary,
   DownloadEvent,
   ScanSnapshot,
   VettedNode,
@@ -508,7 +508,6 @@ export async function checkMediaUnlockItem(name: string) {
 }
 
 export type {
-  ApplyOutcome,
   ExitIp,
   GroupSummary,
   Hop,
@@ -519,26 +518,26 @@ export type {
   VettedNode,
 } from './bindings'
 
-/** Start a backend-owned scan; results arrive as `nodecheck://probe` events. */
+/** Start a full scan of the active subscription. */
 export async function startNodeScan(
-  nodes: string[],
   timeoutMs: number,
   withExitIp: boolean,
   speedLimitBytes: number | null,
 ): Promise<void> {
-  await commands.startNodeScan(nodes, timeoutMs, withExitIp, speedLimitBytes)
+  await commands.startNodeScan(timeoutMs, withExitIp, speedLimitBytes)
 }
 
 export async function getNodeScanState(): Promise<ScanSnapshot> {
   return commands.getNodeScanState()
 }
 
-export async function getNodecheckNodes(): Promise<string[]> {
-  return commands.getNodecheckNodes()
+export async function clearNodeScanState(): Promise<void> {
+  await commands.clearNodeScanState()
 }
 
 export async function applyNodeGroups(
+  profileUid: string,
   nodes: VettedNode[],
-): Promise<ApplyOutcome> {
-  return commands.applyNodeGroups(nodes)
+): Promise<GroupSummary[]> {
+  return commands.applyNodeGroups(profileUid, nodes)
 }

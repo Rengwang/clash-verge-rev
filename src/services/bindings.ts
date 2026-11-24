@@ -184,46 +184,24 @@ export const commands = {
     }),
   checkMediaUnlockItem: (name: string) =>
     __TAURI_INVOKE<UnlockItem_Serialize>('check_media_unlock_item', { name }),
-  getNodecheckNodes: () => __TAURI_INVOKE<string[]>('get_nodecheck_nodes'),
-  /**  Start a backend-owned scan. The page may leave and re-attach at any time. */
   startNodeScan: (
-    nodes: string[],
     timeoutMs: number,
     withExitIp: boolean,
     speedLimitBytes: number | null,
   ) =>
     __TAURI_INVOKE<null>('start_node_scan', {
-      nodes,
       timeoutMs,
       withExitIp,
       speedLimitBytes,
     }),
   getNodeScanState: () =>
     __TAURI_INVOKE<ScanSnapshot_Serialize>('get_node_scan_state'),
-  applyNodeGroups: (nodes: VettedNode_Deserialize[]) =>
-    __TAURI_INVOKE<ApplyOutcome_Serialize>('apply_node_groups', { nodes }),
+  clearNodeScanState: () => __TAURI_INVOKE<null>('clear_node_scan_state'),
+  applyNodeGroups: (profileUid: string, nodes: VettedNode_Deserialize[]) =>
+    __TAURI_INVOKE<GroupSummary[]>('apply_node_groups', { profileUid, nodes }),
 }
 
 /* Types */
-/**  Result of writing the recommendation into the profile. */
-export type ApplyOutcome = ApplyOutcome_Serialize | ApplyOutcome_Deserialize
-
-/**  Result of writing the recommendation into the profile. */
-export type ApplyOutcome_Deserialize = {
-  applied: number
-  persisted: boolean
-  note?: string | null
-  groups: GroupSummary[]
-}
-
-/**  Result of writing the recommendation into the profile. */
-export type ApplyOutcome_Serialize = {
-  applied: number
-  persisted: boolean
-  note: string | null
-  groups: GroupSummary[]
-}
-
 export type AutoProxy = {
   enable: boolean
   url: string
@@ -360,7 +338,6 @@ export type FailedOperation =
   | 'systemProxyRestore'
   | 'systemProxyGuard'
 
-/**  Members written per group. */
 export type GroupSummary = {
   name: string
   members: number
@@ -1191,24 +1168,21 @@ export type SaveProxyPortsOutcome =
   | { status: 'saved' }
   | { status: 'conflict'; port: number; transport: ListenerTransport }
 
-/**  A scan the page can re-attach to at any time. */
 export type ScanSnapshot = ScanSnapshot_Serialize | ScanSnapshot_Deserialize
 
-/**  A scan the page can re-attach to at any time. */
 export type ScanSnapshot_Deserialize = {
   running: boolean
-  total: number
-  done: number
+  profileUid?: string | null
+  nodes: string[]
   startedAt: number
   probes: NodeProbe_Deserialize[]
   error?: string | null
 }
 
-/**  A scan the page can re-attach to at any time. */
 export type ScanSnapshot_Serialize = {
   running: boolean
-  total: number
-  done: number
+  profileUid: string | null
+  nodes: string[]
   startedAt: number
   probes: NodeProbe_Serialize[]
   error: string | null
@@ -1354,16 +1328,13 @@ export type VergeEventPayloads_Serialize = {
   'verge://pending-failures-changed': null
 }
 
-/**  One node the page judged clean, with the exit region it reported. */
 export type VettedNode = VettedNode_Serialize | VettedNode_Deserialize
 
-/**  One node the page judged clean, with the exit region it reported. */
 export type VettedNode_Deserialize = {
   node: string
   country?: string | null
 }
 
-/**  One node the page judged clean, with the exit region it reported. */
 export type VettedNode_Serialize = {
   node: string
   country: string | null

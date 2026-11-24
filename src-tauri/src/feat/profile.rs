@@ -59,6 +59,9 @@ fn rules_reach(groups: &[Proxy], rules: &[Rule], group_name: &str) -> bool {
 /// A pick in a group no rule reaches only carries traffic once the first `select` group listing that group
 /// points at it. Returns that `select` group, whose connections are then stale.
 async fn follow_group_selection(group_name: &str) -> Option<std::string::String> {
+    if super::nodecheck::is_nodecheck_group(group_name) {
+        return None;
+    }
     if !Config::verge()
         .await
         .data_arc()

@@ -2,7 +2,7 @@ use super::CmdResult;
 use crate::{
     cmd::StringifyErr as _,
     cmd::validate::{ValidationNoticeTarget, handle_validation_notice},
-    config::{Config, IProfiles, PrfItem},
+    config::{Config, IProfiles, PrfItem, profiles::PROFILE_WRITE_LOCK},
     core::auto_backup::{AutoBackupManager, AutoBackupTrigger},
     core::{
         CoreManager, handle,
@@ -21,12 +21,18 @@ pub async fn save_profile_file(
     index: std::string::String,
     file_data: Option<std::string::String>,
 ) -> CmdResult<ValidationOutcome> {
-    let index: String = index.into();
-    let file_data = file_data.map(String::from);
-    let file_data = match file_data {
-        Some(d) => d,
-        None => return Ok(ValidationOutcome::Valid),
+    let Some(file_data) = file_data else {
+        return Ok(ValidationOutcome::Valid);
     };
+    let _profile_write = PROFILE_WRITE_LOCK.lock().await;
+    save_profile_file_locked(index, file_data).await
+}
+
+pub(crate) async fn save_profile_file_locked(
+    index: std::string::String,
+    file_data: std::string::String,
+) -> CmdResult<ValidationOutcome> {
+    let index: String = index.into();
 
     let backup_trigger = match index.as_str() {
         "Merge" => Some(AutoBackupTrigger::GlobalMerge),

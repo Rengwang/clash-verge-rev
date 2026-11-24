@@ -5,7 +5,6 @@ import {
   HelpOutlined,
   PlayArrowRounded,
   SaveOutlined,
-  ScienceOutlined,
   SearchRounded,
 } from '@mui/icons-material'
 import {
@@ -31,10 +30,11 @@ import { BasePage } from '@/components/base'
 import {
   applyNodeGroups,
   getNodeScanState,
-  getNodecheckNodes,
+  clearNodeScanState,
   startNodeScan,
   type NodeProbe,
   type ProbeStatus,
+  type ScanSnapshot,
 } from '@/services/cmds'
 import { showNotice } from '@/services/notice-service'
 
@@ -69,20 +69,29 @@ const fmtMs = (value?: number | null) =>
 const STORAGE_KEY = 'clash_verge_nodecheck_results'
 
 type StoredResults = {
-  savedAt: number
+  savedAt?: number
   nodes: string[]
-  probes: Record<string, NodeProbe>
+  probes: NodeProbe[] | Record<string, NodeProbe>
+  startedAt?: number
+  profileUid?: string | null
 }
 
-const loadStoredResults = (): StoredResults | null => {
+const loadStoredResults = (): ScanSnapshot | null => {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY)
     if (!raw) return null
     const parsed = JSON.parse(raw) as StoredResults
-    if (!parsed?.savedAt || !Array.isArray(parsed.nodes) || !parsed.probes) {
+    const startedAt = parsed.startedAt ?? parsed.savedAt
+    if (!startedAt || !Array.isArray(parsed.nodes) || !parsed.probes)
       return null
+    return {
+      startedAt,
+      nodes: parsed.nodes,
+      probes: Object.values(parsed.probes),
+      profileUid: parsed.profileUid ?? null,
+      running: false,
+      error: null,
     }
-    return parsed
   } catch (error) {
     console.error('读取上次检测结果失败', error)
     return null
@@ -122,18 +131,8 @@ const loadOptions = (): ScanOptions => {
 }
 
 const NodeCheckPage = () => {
-  const [initial] = useState(loadStoredResults)
+  const [snapshot, setSnapshot] = useState(loadStoredResults)
   const [options] = useState(loadOptions)
-  const [nodes, setNodes] = useState<string[]>(() => initial?.nodes ?? [])
-  const [probes, setProbes] = useState<Record<string, NodeProbe>>(
-    () => initial?.probes ?? {},
-  )
-  const [savedAt, setSavedAt] = useState<number | null>(
-    () => initial?.savedAt ?? null,
-  )
-  const [running, setRunning] = useState(false)
-  const [done, setDone] = useState(0)
-  const [total, setTotal] = useState(0)
   const [filter, setFilter] = useState('')
   const [timeoutMs, setTimeoutMs] = useState(options.timeoutMs)
   const [withExitIp, setWithExitIp] = useState(options.withExitIp)
@@ -141,7 +140,10 @@ const NodeCheckPage = () => {
   const [speedLimitMb, setSpeedLimitMb] = useState(options.speedLimitMb)
   const [sortBy, setSortBy] = useState<SortMode>(options.sortBy)
   const [applying, setApplying] = useState(false)
-  const [loading, setLoading] = useState(false)
+  const [starting, setStarting] = useState(false)
+  const [attached, setAttached] = useState(false)
+  const running = snapshot?.running ?? false
+  const requestRef = useRef(0)
 
   // Remember the controls: the chosen size / sort / switches should survive a page switch.
   useEffect(() => {
@@ -159,212 +161,132 @@ const NodeCheckPage = () => {
     }
   }, [timeoutMs, withExitIp, speedEnabled, speedLimitMb, sortBy])
 
-  // Keep the last report until the next scan starts, so leaving the page loses nothing.
-  useEffect(() => {
-    if (!Object.keys(probes).length) return
-    const timer = window.setTimeout(() => {
-      const stamp = Date.now()
-      try {
-        window.localStorage.setItem(
-          STORAGE_KEY,
-          JSON.stringify({ savedAt: stamp, nodes, probes }),
-        )
-        setSavedAt(stamp)
-      } catch (error) {
-        console.error('保存检测结果失败', error)
-      }
-    }, 600)
-    return () => window.clearTimeout(timer)
-  }, [probes, nodes])
-
-  const clearResults = () => {
-    setProbes({})
-    setSavedAt(null)
-    try {
-      window.localStorage.removeItem(STORAGE_KEY)
-    } catch (error) {
-      console.error('清空检测结果失败', error)
-    }
-  }
-
-  const fetchNodes = async (): Promise<string[]> => {
-    setLoading(true)
-    try {
-      const list = await getNodecheckNodes()
-      setNodes(list)
-      return list
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  // The page opens ready to scan: nodes are fetched once on mount unless a report restored them.
-  const bootstrappedRef = useRef(false)
-  useEffect(() => {
-    if (bootstrappedRef.current) return
-    bootstrappedRef.current = true
-    if (Object.keys(probes).length) return
-    getNodecheckNodes()
-      .then((list) => setNodes(list))
-      .catch((error) => console.error('预读节点失败', error))
-  }, [probes])
-
-  // Attach to the backend scan: it keeps running while this page is unmounted.
-  const sawRunningRef = useRef(false)
   const syncScan = useCallback(async () => {
+    const id = ++requestRef.current
+    const next = await getNodeScanState()
+    if (id !== requestRef.current) return
+    setAttached(true)
+    if (!next.startedAt) return
+    setSnapshot(next)
     try {
-      const snapshot = await getNodeScanState()
-      if (snapshot.probes.length) {
-        setProbes(
-          Object.fromEntries(
-            snapshot.probes.map((probe) => [probe.node, probe]),
-          ),
-        )
-        setSavedAt(snapshot.startedAt || null)
-        setDone(snapshot.done)
-        setTotal(snapshot.total)
-      }
-      setRunning(snapshot.running)
-      if (snapshot.running) {
-        sawRunningRef.current = true
-        return
-      }
-      if (sawRunningRef.current) {
-        sawRunningRef.current = false
-        if (snapshot.error) {
-          showNotice.error('检测中断', snapshot.error)
-        } else {
-          showNotice.success('检测完成')
-        }
+      if (next.running || next.error) {
+        window.localStorage.removeItem(STORAGE_KEY)
+      } else {
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
       }
     } catch (error) {
-      console.error('读取检测状态失败', error)
+      console.error('保存检测结果失败', error)
     }
   }, [])
 
   useEffect(() => {
-    void syncScan()
+    void syncScan().catch((error) =>
+      showNotice.error('读取检测状态失败', error),
+    )
+    return () => {
+      requestRef.current += 1
+    }
   }, [syncScan])
 
-  // Poll while the backend reports a running scan; it survives page switches.
   useEffect(() => {
     if (!running) return
-    const timer = window.setInterval(() => {
-      void syncScan()
-    }, 1500)
-    return () => window.clearInterval(timer)
+    let timer: number
+    let active = true
+    const poll = async () => {
+      try {
+        await syncScan()
+      } catch (error) {
+        console.error('读取检测状态失败', error)
+      }
+      if (active) timer = window.setTimeout(poll, 1200)
+    }
+    timer = window.setTimeout(poll, 1200)
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+      requestRef.current += 1
+    }
   }, [running, syncScan])
 
-  const visible = useMemo(() => {
-    const keyword = filter.trim().toLowerCase()
-    const matches = keyword
-      ? nodes.filter((node) => node.toLowerCase().includes(keyword))
-      : nodes
-    const known = matches.filter((node) => probes[node])
-    known.sort((left, right) => {
+  const { probes, visible, candidates } = useMemo(() => {
+    const probes = Object.fromEntries(
+      (snapshot?.probes ?? []).map((probe) => [probe.node, probe]),
+    )
+    const compare = (left: string, right: string) => {
       const a = probes[left]
       const b = probes[right]
+      if (!a || !b)
+        return Number(!!b) - Number(!!a) || left.localeCompare(right)
       if (a.candidate !== b.candidate) return a.candidate ? -1 : 1
-      if (a.candidate && sortBy === 'speed') {
-        const delta = (b.speed?.mbps ?? -1) - (a.speed?.mbps ?? -1)
-        if (delta !== 0) return delta
-      }
-      const keyA = a.rankKeyMs ?? Number.MAX_SAFE_INTEGER
-      const keyB = b.rankKeyMs ?? Number.MAX_SAFE_INTEGER
-      if (keyA !== keyB) return keyA - keyB
-      return left.localeCompare(right)
-    })
-    const pending = matches.filter((node) => !probes[node])
-    return [...known, ...pending]
-  }, [nodes, probes, filter, sortBy])
-
-  const candidates = useMemo(() => {
-    const list = Object.values(probes).filter((probe) => probe.candidate)
-    list.sort((a, b) => {
       if (sortBy === 'speed') {
-        const delta = (b.speed?.mbps ?? -1) - (a.speed?.mbps ?? -1)
-        if (delta !== 0) return delta
+        const difference = (b.speed?.mbps ?? -1) - (a.speed?.mbps ?? -1)
+        if (difference) return difference
       }
       return (
         (a.rankKeyMs ?? Number.MAX_SAFE_INTEGER) -
-        (b.rankKeyMs ?? Number.MAX_SAFE_INTEGER)
+          (b.rankKeyMs ?? Number.MAX_SAFE_INTEGER) || left.localeCompare(right)
       )
-    })
-    return list.map((probe) => probe.node)
-  }, [probes, sortBy])
+    }
+    const names = [...(snapshot?.nodes ?? [])].sort(compare)
+    const keyword = filter.trim().toLowerCase()
+    return {
+      probes,
+      visible: names.filter((node) => node.toLowerCase().includes(keyword)),
+      candidates: names.filter((node) => probes[node]?.candidate),
+    }
+  }, [snapshot, filter, sortBy])
 
   const startScan = async () => {
-    let list = nodes
-    if (!list.length) {
-      try {
-        list = await fetchNodes()
-      } catch (error: any) {
-        showNotice.error('读取节点失败', error)
-        return
-      }
-    }
-    const targets = filter.trim()
-      ? list.filter((node) =>
-          node.toLowerCase().includes(filter.trim().toLowerCase()),
-        )
-      : list
-    if (!targets.length) {
-      showNotice.error('当前筛选没有节点')
-      return
-    }
-
-    setProbes({})
-    setSavedAt(null)
+    setStarting(true)
     try {
+      await startNodeScan(
+        timeoutMs,
+        withExitIp,
+        speedEnabled ? speedLimitMb * 1024 * 1024 : null,
+      )
+      await syncScan()
+    } catch (error) {
+      showNotice.error('检测启动失败', error)
+    } finally {
+      setStarting(false)
+    }
+  }
+
+  const clearResults = async () => {
+    try {
+      await clearNodeScanState()
+      requestRef.current += 1
+      setSnapshot(null)
       window.localStorage.removeItem(STORAGE_KEY)
     } catch (error) {
-      console.error('清空检测结果失败', error)
-    }
-    setDone(0)
-    setTotal(targets.length)
-
-    try {
-      const speedLimitBytes = speedEnabled ? speedLimitMb * 1024 * 1024 : null
-      await startNodeScan(targets, timeoutMs, withExitIp, speedLimitBytes)
-      setRunning(true)
-    } catch (error: any) {
-      showNotice.error('检测启动失败', error)
+      showNotice.error('清空检测结果失败', error)
     }
   }
 
   const applyGroup = async () => {
-    if (!candidates.length) {
-      showNotice.error('没有通过检测的节点，保留现有分组')
-      return
-    }
+    if (!snapshot?.profileUid || snapshot.error || running) return
     setApplying(true)
     try {
-      const outcome = await applyNodeGroups(
+      const groups = await applyNodeGroups(
+        snapshot.profileUid,
         candidates.map((node) => ({
           node,
           country: probes[node]?.exitIp?.country ?? null,
         })),
       )
-      const summary = outcome.groups
-        .filter((group) => group.members > 0 || group.name === '⚡ 全部节点')
-        .map((group) =>
-          group.name === '⚡ 全部节点'
-            ? group.name
-            : `${group.name} ${group.members}`,
-        )
-        .join(' · ')
-      if (outcome.persisted) {
-        showNotice.success('节点组已写入', summary)
-      } else {
-        showNotice.warning('只写入了本次运行', outcome.note ?? summary)
-      }
-    } catch (error: any) {
+      showNotice.success(
+        '节点组已写入',
+        groups.map((group) => `${group.name} ${group.members}`).join(' · '),
+      )
+    } catch (error) {
       showNotice.error('写入分组失败', error)
     } finally {
       setApplying(false)
     }
   }
 
+  const total = snapshot?.nodes.length ?? 0
+  const done = snapshot?.probes.length ?? 0
   return (
     <BasePage
       title="节点体检"
@@ -374,13 +296,13 @@ const NodeCheckPage = () => {
             size="small"
             variant="contained"
             startIcon={
-              running || loading ? (
+              running || starting ? (
                 <CircularProgress size={14} />
               ) : (
                 <PlayArrowRounded />
               )
             }
-            disabled={running}
+            disabled={!attached || running || starting || applying}
             onClick={startScan}
           >
             开始检测
@@ -392,7 +314,15 @@ const NodeCheckPage = () => {
             startIcon={
               applying ? <CircularProgress size={14} /> : <SaveOutlined />
             }
-            disabled={applying || running || !candidates.length}
+            disabled={
+              !attached ||
+              applying ||
+              starting ||
+              running ||
+              !snapshot?.profileUid ||
+              !!snapshot.error ||
+              done !== total
+            }
             onClick={applyGroup}
           >
             应用分组（{candidates.length}）
@@ -480,27 +410,15 @@ const NodeCheckPage = () => {
           <MenuItem value="speed">按网速</MenuItem>
         </TextField>
         <Typography variant="body2" color="text.secondary">
-          节点 {nodes.length} 个 · 候选 {candidates.length} 个
-          {savedAt ? ` · 上次检测 ${new Date(savedAt).toLocaleString()}` : ''}
+          节点 {total} 个 · 候选 {candidates.length} 个
+          {snapshot?.startedAt
+            ? ` · 上次检测 ${new Date(snapshot.startedAt).toLocaleString()}`
+            : ''}
         </Typography>
         <Button
           size="small"
-          startIcon={<ScienceOutlined />}
-          onClick={() => {
-            fetchNodes()
-              .then((list) =>
-                showNotice.success(`已刷新 ${list.length} 个节点`),
-              )
-              .catch((error: any) => showNotice.error('读取节点失败', error))
-          }}
-          disabled={running || loading}
-        >
-          刷新节点
-        </Button>
-        <Button
-          size="small"
           onClick={clearResults}
-          disabled={running || !Object.keys(probes).length}
+          disabled={!attached || running || starting || applying || !snapshot}
         >
           清空结果
         </Button>
@@ -513,23 +431,25 @@ const NodeCheckPage = () => {
             value={total ? (done / total) * 100 : 0}
           />
           <Typography variant="caption" color="text.secondary">
-            {done}/{total} 已完成；检测期间会临时增加回环入口，结束后自动恢复
+            {done}/{total} 已完成 · 可切到其他页面继续检测
           </Typography>
         </Box>
       )}
 
+      {snapshot?.error && (
+        <Typography color="error" variant="body2" sx={{ pb: 1 }}>
+          检测中断 · {snapshot.error}
+        </Typography>
+      )}
       <Divider sx={{ mb: 1 }} />
 
       <Box sx={{ overflowY: 'auto', flex: 1, pr: 0.5 }}>
         {!visible.length && (
           <Box sx={{ py: 6, textAlign: 'center', color: 'text.secondary' }}>
             <Typography variant="body2">
-              点「开始检测」会自动读取当前订阅节点。上次结果会保留，
-              直到你重新检测或点「清空结果」。
-            </Typography>
-            <Typography variant="caption">
-              判定标准：Google 不跳香港域名 + GitHub 正常 + 非香港出口；
-              候选节点可选下载测速，排序支持按延迟或按网速。
+              {total
+                ? '没有找到匹配节点'
+                : '开始检测会读取当前订阅的全部节点。'}
             </Typography>
           </Box>
         )}
