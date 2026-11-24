@@ -1134,7 +1134,7 @@ dependencies = [
  "socket2",
  "specta",
  "specta-typescript",
- "sysproxy",
+ "sysproxy 0.7.2",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
@@ -1241,8 +1241,8 @@ dependencies = [
 
 [[package]]
 name = "clash_verge_service_ipc"
-version = "2.8.2"
-source = "git+https://github.com/clash-verge-rev/clash-verge-service-ipc.git?branch=main#3e06ff153e9cb19ae20e0a61f861b371d3f7b2aa"
+version = "2.7.7"
+source = "git+https://github.com/clash-verge-rev/clash-verge-service-ipc.git?rev=3ed29700b093190b5e7addcaa892e77f172af544#3ed29700b093190b5e7addcaa892e77f172af544"
 dependencies = [
  "anyhow",
  "kode-bridge",
@@ -1254,7 +1254,7 @@ dependencies = [
  "sha2 0.11.1",
  "strum",
  "strum_macros",
- "sysproxy",
+ "sysproxy 0.7.1",
  "tokio",
  "url",
  "windows-service",
@@ -3895,16 +3895,16 @@ dependencies = [
 
 [[package]]
 name = "kode-bridge"
-version = "0.6.0"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b17456ae84ba9c0da0f189bf00d13019805b89563ba846cd15ccd8c4bd6a2713"
+checksum = "cdb14ea1ba42eebb57b46bcdd67a20f11a3f076d846ddf772c68d7439f6c6eca"
 dependencies = [
  "bytes",
  "futures",
  "http",
  "httparse",
  "libc",
- "parking_lot 0.13.0",
+ "parking_lot 0.12.5",
  "path-tree",
  "pin-project-lite",
  "rand 0.10.2",
@@ -7113,12 +7113,26 @@ dependencies = [
 
 [[package]]
 name = "sysproxy"
+version = "0.7.1"
+source = "git+https://github.com/clash-verge-rev/sysproxy-rs.git?branch=main#89ad876a0942c049ae72e1472f9fc3ed62023c5e"
+dependencies = [
+ "log",
+ "system-configuration",
+ "thiserror 2.0.20",
+ "url",
+ "which 8.0.5",
+ "windows 0.62.2",
+ "winreg 0.55.0",
+ "xdg",
+]
+
+[[package]]
+name = "sysproxy"
 version = "0.7.2"
 source = "git+https://github.com/clash-verge-rev/sysproxy-rs.git?rev=2c9d0a538052aac6e44ad413156a6e848da262b9#2c9d0a538052aac6e44ad413156a6e848da262b9"
 dependencies = [
  "iptools",
  "log",
- "serde",
  "system-configuration",
  "thiserror 2.0.20",
  "tokio",

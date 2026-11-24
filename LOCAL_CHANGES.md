@@ -30,7 +30,7 @@ Google 跳转到 `google.com.hk` 会单独记录，仅香港节点可接受该�
 | 文件 | 改动 |
 |---|---|
 | `Cargo.toml` | workspace `members` / `workspace.dependencies` 各加 1 行 |
-| `src-tauri/Cargo.toml` | 依赖加 1 行 |
+| `src-tauri/Cargo.toml` | 加入体检依赖并固定本地构建的服务 IPC 版本 |
 | `src-tauri/src/feat/mod.rs` | `mod nodecheck;` + `pub use nodecheck::*;` |
 | `src-tauri/src/cmd/mod.rs` | `pub mod nodecheck;` + `pub use nodecheck::*;` |
 | `src-tauri/src/ipc.rs` | `collect_commands!` 注册体检命令 |
@@ -61,6 +61,8 @@ bash scripts/local/build.sh
   回到原订阅才能写入旧报告。
 - 分组结果保存在当前订阅的「分组」扩展。应用时保留无关扩展条目，订阅刷新不会写回检测名单。
   当订阅移除已通过的节点时，运行中的组只显示仍可用的节点。
+- 地区组与节点同名时，运行配置给该组加「体检」后缀，保留原始节点名和已保存的候选名单。
 - 空地区组使用 Mihomo 的 REJECT 兜底。纯净和 Claude 仍保留完整的五个地区组。
+- 本地构建固定服务 IPC 2.7.7，与这台 Mac 上现有守护进程匹配。
 - 本地构建关闭官方 updater 产物，更新地址配置在 `tauri.local.conf.json`。
   macOS 应用包用于本机安装，采用临时签名。

@@ -937,12 +937,10 @@ pub async fn enhance(
         ChainType::Groups(groups) if !profile_uid.is_empty() => Some(&groups.prepend),
         _ => None,
     };
-    if let Some(groups) = nodecheck_groups {
-        crate::feat::overlay_nodecheck_groups(&mut config, groups);
-    }
+    let region_names = nodecheck_groups.map(|groups| crate::feat::overlay_nodecheck_groups(&mut config, groups));
     let mut config = cleanup_proxy_groups(config);
-    if nodecheck_groups.is_some() {
-        crate::feat::allow_empty_nodecheck_groups(&mut config);
+    if let Some(names) = region_names {
+        crate::feat::allow_empty_nodecheck_groups(&mut config, &names);
     }
     let config = use_sort(config);
 

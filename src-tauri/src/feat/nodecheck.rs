@@ -45,8 +45,62 @@ fn group_name(group: &Value) -> Option<&str> {
     group.get("name").and_then(Value::as_str)
 }
 
-pub(super) fn is_nodecheck_group(name: &str) -> bool {
+fn is_saved_group(name: &str) -> bool {
     matches!(name, GROUP_PURE | GROUP_CLAUDE | GROUP_ALL) || REGION_GROUPS.contains(&name)
+}
+
+const REGION_ALIAS_SUFFIX: &str = "（体检）";
+
+pub(super) fn is_nodecheck_group(name: &str) -> bool {
+    is_saved_group(name)
+        || REGION_GROUPS.iter().any(|region| {
+            name.strip_prefix(region)
+                .and_then(|suffix| suffix.strip_prefix(REGION_ALIAS_SUFFIX))
+                .is_some_and(|index| {
+                    index.is_empty() || index.strip_prefix(' ').is_some_and(|n| n.parse::<usize>().is_ok())
+                })
+        })
+}
+
+fn runtime_region_names(config: &Mapping) -> HashMap<&'static str, String> {
+    let proxies = config
+        .get("proxies")
+        .and_then(Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter_map(group_name);
+    let providers = config
+        .get("proxy-providers")
+        .and_then(Value::as_mapping)
+        .into_iter()
+        .flat_map(Mapping::keys)
+        .filter_map(Value::as_str);
+    let collisions: HashSet<_> = proxies.chain(providers).collect();
+    let group_names = config
+        .get("proxy-groups")
+        .and_then(Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter_map(group_name);
+    let mut occupied: HashSet<_> = collisions.iter().copied().map(str::to_owned).collect();
+    occupied.extend(group_names.map(str::to_owned));
+
+    REGION_GROUPS
+        .into_iter()
+        .map(|region| {
+            if !collisions.contains(region) {
+                return (region, region.to_owned());
+            }
+            let base = format!("{region}{REGION_ALIAS_SUFFIX}");
+            let mut candidate = base.clone();
+            let mut index = 2;
+            while !occupied.insert(candidate.clone()) {
+                candidate = format!("{base} {index}");
+                index += 1;
+            }
+            (region, candidate)
+        })
+        .collect()
 }
 
 fn region_of(node: &str, country: Option<&str>) -> Option<&'static str> {
@@ -226,7 +280,7 @@ fn plan_groups(entries: &[VettedNode], available: &HashMap<String, Option<String
     (planned, summaries)
 }
 
-pub(crate) fn overlay_nodecheck_groups(config: &mut Mapping, saved: &[Value]) {
+pub(crate) fn overlay_nodecheck_groups(config: &mut Mapping, saved: &[Value]) -> Vec<String> {
     let completed = REGION_GROUPS
         .iter()
         .any(|name| saved.iter().any(|group| group_name(group) == Some(name)));
@@ -258,24 +312,36 @@ pub(crate) fn overlay_nodecheck_groups(config: &mut Mapping, saved: &[Value]) {
         }
     }
 
+    // Names in the extension identify regions. Only the effective group name changes on a collision.
+    let aliases = runtime_region_names(config);
+    for (region, group) in REGION_GROUPS.iter().zip(&mut groups[1..=REGION_GROUPS.len()]) {
+        if let Some(group) = group.as_mapping_mut() {
+            group.insert(key("name"), key(&aliases[region]));
+        }
+    }
+    let parents = CLEAN_REGIONS.map(|region| key(&aliases[region]));
+    groups[0] = Value::Mapping(selector(GROUP_PURE, parents.clone()));
+    groups[REGION_GROUPS.len() + 1] = Value::Mapping(selector(GROUP_CLAUDE, parents));
+
     let original = config.remove("proxy-groups");
     if let Some(Value::Sequence(original)) = original {
         groups.extend(
             original
                 .into_iter()
-                .filter(|group| !group_name(group).is_some_and(is_nodecheck_group)),
+                .filter(|group| !group_name(group).is_some_and(is_saved_group)),
         );
     }
     config.insert(key("proxy-groups"), Value::Sequence(groups));
+    aliases.into_values().collect()
 }
 
-pub(crate) fn allow_empty_nodecheck_groups(config: &mut Mapping) {
+pub(crate) fn allow_empty_nodecheck_groups(config: &mut Mapping, regions: &[String]) {
     let Some(Value::Sequence(groups)) = config.get_mut("proxy-groups") else {
         return;
     };
     for group in groups
         .iter_mut()
-        .filter(|group| group_name(group).is_some_and(|name| REGION_GROUPS.contains(&name)))
+        .filter(|group| group_name(group).is_some_and(|name| regions.iter().any(|region| region == name)))
     {
         if let Some(group) = group.as_mapping_mut()
             && group
@@ -334,7 +400,7 @@ fn update_extension(existing: &str, mut groups: Vec<Value>) -> Result<Mapping> {
             Some(Value::Null) | None => Vec::new(),
             Some(_) => bail!("分组扩展中的 {field} 必须是列表"),
         };
-        old.retain(|group| !group_name(group).is_some_and(is_nodecheck_group));
+        old.retain(|group| !group_name(group).is_some_and(is_saved_group));
         if field == "prepend" {
             groups.append(&mut old);
             root.insert(key(field), Value::Sequence(std::mem::take(&mut groups)));
@@ -349,6 +415,54 @@ fn update_extension(existing: &str, mut groups: Vec<Value>) -> Result<Mapping> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_name_node_keeps_its_place_and_both_selectors_use_the_region_alias() -> Result<()> {
+        let original: Mapping = serde_yaml_ng::from_str(
+            r"
+proxies:
+  - {name: 台湾, type: ss}
+  - {name: 台湾（体检）, type: ss}
+  - {name: 台湾 B, type: ss}
+  - {name: 香港, type: ss}
+proxy-groups:
+  - {name: 台湾（体检） 2, type: select, proxies: [台湾]}
+",
+        )?;
+        let entries = ["台湾 B", "台湾"].map(|node| VettedNode {
+            node: node.into(),
+            country: Some("TW".into()),
+        });
+        let available = scan::direct_names(&original)
+            .map(|name| (name.to_owned(), None))
+            .collect();
+        let (groups, _) = plan_groups(&entries, &available);
+        let extension = update_extension("prepend: []", groups)?;
+        let saved = extension["prepend"]
+            .as_sequence()
+            .ok_or_else(|| anyhow!("missing prepend"))?;
+        let mut runtime = original.clone();
+        let regions = overlay_nodecheck_groups(&mut runtime, saved);
+        allow_empty_nodecheck_groups(&mut runtime, &regions);
+
+        assert_eq!(runtime.get("proxies"), original.get("proxies"));
+        let rendered = runtime["proxy-groups"]
+            .as_sequence()
+            .ok_or_else(|| anyhow!("missing groups"))?;
+        assert_eq!(group_name(&saved[2]), Some("台湾"));
+        assert_eq!(group_name(&rendered[2]), Some("台湾（体检） 3"));
+        assert_eq!(
+            rendered[2]["proxies"],
+            Value::Sequence(["台湾 B", "台湾"].map(key).into())
+        );
+        assert_eq!(rendered[0]["proxies"][1], key("台湾（体检） 3"));
+        assert_eq!(rendered[8]["proxies"], rendered[0]["proxies"]);
+        assert_eq!(group_name(&rendered[5]), Some("香港（体检）"));
+        assert_eq!(rendered[5]["filter"], key("(?!)"));
+        assert_eq!(group_name(&rendered[10]), Some("台湾（体检） 2"));
+        assert_eq!(rendered[10]["proxies"][0], key("台湾"));
+        Ok(())
+    }
 
     #[test]
     fn refresh_keeps_manual_members_and_reapplies_them_after_scripts() -> Result<()> {
