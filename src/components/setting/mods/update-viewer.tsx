@@ -245,7 +245,11 @@ const remarkGitHubAlerts = (labels: Record<GitHubAlertType, string>) => {
   return visit
 }
 
-export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
+export interface UpdateViewerRef extends DialogRef {
+  open: (update?: Update | null) => void
+}
+
+export function UpdateViewer({ ref }: { ref?: Ref<UpdateViewerRef> }) {
   const { t, i18n } = useTranslation()
 
   const [open, setOpen] = useState(false)
@@ -263,11 +267,14 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
   })
   const { downloaded, total } = download
 
+  // Install cannot be cancelled; only the download can.
+  const [installing, setInstalling] = useState(false)
+
   const progress = total <= 0 ? 0 : Math.min((downloaded / total) * 100, 100)
 
   useImperativeHandle(ref, () => ({
-    open: () => {
-      setRefreshedUpdate(undefined)
+    open: (update) => {
+      setRefreshedUpdate(update)
       setOpen(true)
     },
     close: () => setOpen(false),
@@ -299,19 +306,8 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
     return updateInfo?.body
   }, [activeLanguage, t, updateInfo])
 
-  const breakChangeFlag = useMemo(() => {
-    if (!updateInfo?.body) {
-      return false
-    }
-    return updateInfo?.body.toLowerCase().includes('break change')
-  }, [updateInfo])
-
   const onUpdate = useLockFn(async () => {
     if (!updateInfo?.body) return
-    if (breakChangeFlag) {
-      showNotice.error('settings.modals.update.messages.breakChangeError')
-      return
-    }
     if (updateState) return
     setUpdateState(true)
     setDownload({ downloaded: 0, total: 0 })
@@ -329,6 +325,8 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
           ...prev,
           total: prev.total || prev.downloaded,
         }))
+      } else if (event.event === 'Installing') {
+        setInstalling(true)
       }
     }
 
@@ -362,6 +360,7 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
     } finally {
       setUpdateState(false)
       setDownload({ downloaded: 0, total: 0 })
+      setInstalling(false)
     }
   })
 
@@ -415,6 +414,7 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
       }}
       okBtn={t('settings.modals.update.actions.update')}
       cancelBtn={t('shared.actions.cancel')}
+      disableCancel={installing}
       onClose={() => setOpen(false)}
       onCancel={() => {
         if (updateState) {
@@ -556,7 +556,7 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
       </Box>
       {updateState && (
         <LinearProgress
-          variant={total > 0 ? 'determinate' : 'indeterminate'}
+          variant={total > 0 && !installing ? 'determinate' : 'indeterminate'}
           value={progress}
           sx={{ mt: 1 }}
         />
