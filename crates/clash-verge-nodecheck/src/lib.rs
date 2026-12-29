@@ -642,12 +642,28 @@ pub async fn probe_node(
     probe_result.rank_key_ms = google.header_ms;
 
     if let Some(limit) = speed_limit {
-        probe_result.speed = Some(read_speed(&client, limit, Duration::from_secs(25)).await);
+        if probe_result.candidate || (is_transport_reachable(google.status) && is_transport_reachable(github.status)) {
+            probe_result.speed = Some(read_speed(&client, limit, Duration::from_secs(12)).await);
+        }
     }
 
     probe_result.google = Some(google);
     probe_result.github = Some(github);
     probe_result
+}
+
+fn is_transport_reachable(status: ProbeStatus) -> bool {
+    matches!(
+        status,
+        ProbeStatus::GoogleOk
+            | ProbeStatus::GithubOk
+            | ProbeStatus::CaptchaOrRateLimit
+            | ProbeStatus::Blocked
+            | ProbeStatus::Consent
+            | ProbeStatus::Login
+            | ProbeStatus::HkRedirect
+            | ProbeStatus::RegionalDomain
+    )
 }
 
 /// Probe many nodes with a bounded number of concurrent scans, reporting each completion.

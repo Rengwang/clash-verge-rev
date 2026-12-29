@@ -20,7 +20,8 @@ use crate::config::{Config, profiles::PROFILE_WRITE_LOCK};
 use crate::core::handle::Handle;
 use crate::utils::dirs;
 
-const CONCURRENCY: usize = 8;
+const CONCURRENCY: usize = 6;
+const RELAY_CONCURRENCY: usize = 2;
 const START_TIMEOUT: Duration = Duration::from_secs(35);
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, specta::Type)]
@@ -412,6 +413,33 @@ fn is_relay_eligible(probe: &NodeProbe) -> bool {
         || (is_relay_transport_healthy(probe.google.as_ref()) && is_relay_transport_healthy(probe.github.as_ref()))
 }
 
+fn relay_latency_ms(probe: &NodeProbe) -> u64 {
+    let headers: Vec<u64> = [probe.google.as_ref(), probe.github.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o.header_ms)
+        .collect();
+    let base_header = if headers.is_empty() {
+        probe.rank_key_ms.unwrap_or(2000)
+    } else {
+        headers.iter().sum::<u64>() / headers.len() as u64
+    };
+    if probe.speed.is_some() {
+        return base_header;
+    }
+    let body_samples: Vec<u64> = [probe.google.as_ref(), probe.github.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o.header_ms.map(|h| o.total_ms.saturating_sub(h)))
+        .collect();
+    let body_penalty = if body_samples.is_empty() {
+        0
+    } else {
+        (body_samples.iter().sum::<u64>() / body_samples.len() as u64) / 2
+    };
+    base_header.saturating_add(body_penalty)
+}
+
 fn is_unstable_server(failed: usize, total: usize) -> bool {
     failed >= 2 && failed * 2 >= total
 }
@@ -422,6 +450,7 @@ async fn run_mihomo_probe_pass<F>(
     timeout: Duration,
     with_exit_ip: bool,
     speed_limit: Option<u64>,
+    concurrency: usize,
     should_stage_providers: bool,
     on_done: F,
 ) -> Result<Vec<NodeProbe>>
@@ -478,7 +507,7 @@ where
         let endpoints = targets.into_keys().zip(ports).collect();
         let probes = tokio::select! {
             status = core.wait() => return Err(core_stopped(status)),
-            probes = clash_verge_nodecheck::check_nodes(endpoints, CONCURRENCY, timeout, with_exit_ip, speed_limit, on_done) => probes,
+            probes = clash_verge_nodecheck::check_nodes(endpoints, concurrency, timeout, with_exit_ip, speed_limit, on_done) => probes,
             () = shutdown_requested() => bail!("应用即将退出"),
         };
         if probes.len() != count {
@@ -507,6 +536,7 @@ async fn run_scan(
         timeout,
         with_exit_ip,
         speed_limit,
+        CONCURRENCY,
         true,
         |probe| {
             lock_scan().probes.push(probe.clone());
@@ -588,10 +618,7 @@ async fn run_scan(
                 .as_ref()
                 .and_then(|ip| ip.country.clone())
                 .or_else(|| relay::infer_country_from_name(&probe.node).map(str::to_owned));
-            let latency_ms = probe
-                .rank_key_ms
-                .or_else(|| probe.github.as_ref().and_then(|g| g.header_ms))
-                .unwrap_or(2000);
+            let latency_ms = relay_latency_ms(probe);
             Some(RelayCandidate {
                 name: probe.node.clone(),
                 server,
@@ -698,13 +725,15 @@ async fn run_scan(
     phase2_runtime.insert(key("proxies"), Value::Sequence(phase2_proxies));
     phase2_runtime.insert(key("proxy-groups"), Value::Sequence(Vec::new()));
 
+    let relay_speed_limit = speed_limit.map(|limit| limit.min(1024 * 1024));
     let meta_phase2a = rescue_meta.clone();
     let phase2a_probes = run_mihomo_probe_pass(
         phase2_runtime.clone(),
         phase2_targets,
         timeout,
         with_exit_ip,
-        speed_limit,
+        relay_speed_limit,
+        RELAY_CONCURRENCY,
         false,
         move |probe| {
             if !probe.candidate {
@@ -801,7 +830,8 @@ async fn run_scan(
             phase2b_targets,
             timeout,
             with_exit_ip,
-            speed_limit,
+            relay_speed_limit,
+            RELAY_CONCURRENCY,
             false,
             move |probe| {
                 if !probe.candidate {
@@ -937,5 +967,40 @@ proxy-groups:
             ProbeStatus::GoogleOk,
             ProbeStatus::NetworkError
         )));
+    }
+
+    #[test]
+    fn relay_latency_ms_uses_dual_headers_and_body_time_when_speed_is_off() {
+        let make_outcome = |status: ProbeStatus, header_ms: u64, total_ms: u64| Outcome {
+            status,
+            reason: status.reason().to_owned(),
+            http_code: Some(200),
+            final_url: String::new(),
+            header_ms: Some(header_ms),
+            total_ms,
+            sample_bytes: 0,
+            chain: Vec::new(),
+            observed_hk_domain: false,
+            observed_cn_domain: false,
+            error: None,
+        };
+        let no_speed = NodeProbe {
+            node: "n".into(),
+            candidate: true,
+            google: Some(make_outcome(ProbeStatus::GoogleOk, 100, 300)),
+            github: Some(make_outcome(ProbeStatus::GithubOk, 200, 600)),
+            exit_ip: None,
+            speed: None,
+            relay: None,
+            rank_key_ms: Some(100),
+        };
+        // avg header = (100 + 200)/2 = 150; avg body = (200 + 400)/2 = 300; half = 150 => 300
+        assert_eq!(relay_latency_ms(&no_speed), 300);
+
+        let with_speed = NodeProbe {
+            speed: Some(clash_verge_nodecheck::SpeedResult::default()),
+            ..no_speed
+        };
+        assert_eq!(relay_latency_ms(&with_speed), 150);
     }
 }

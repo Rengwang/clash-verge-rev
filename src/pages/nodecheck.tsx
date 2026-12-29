@@ -118,11 +118,13 @@ type ScanOptions = {
   sortBy: SortMode
 }
 
+const VALID_SPEED_LIMITS_MB = [0.5, 1, 2, 5] as const
+
 const DEFAULT_OPTIONS: ScanOptions = {
   timeoutMs: 8000,
   withExitIp: true,
-  speedEnabled: true,
-  speedLimitMb: 10,
+  speedEnabled: false,
+  speedLimitMb: 2,
   autoRelay: true,
   stripSubscriptionGroups: true,
   sortBy: 'latency',
@@ -133,7 +135,15 @@ const loadOptions = (): ScanOptions => {
     const raw = window.localStorage.getItem(OPTIONS_KEY)
     if (!raw) return DEFAULT_OPTIONS
     const parsed = JSON.parse(raw) as Partial<ScanOptions>
-    return { ...DEFAULT_OPTIONS, ...parsed }
+    const merged = { ...DEFAULT_OPTIONS, ...parsed }
+    if (
+      !VALID_SPEED_LIMITS_MB.includes(
+        merged.speedLimitMb as (typeof VALID_SPEED_LIMITS_MB)[number],
+      )
+    ) {
+      merged.speedLimitMb = DEFAULT_OPTIONS.speedLimitMb
+    }
+    return merged
   } catch (error) {
     console.error('读取检测选项失败', error)
     return DEFAULT_OPTIONS
@@ -266,7 +276,7 @@ const NodeCheckPage = () => {
       await startNodeScan(
         timeoutMs,
         withExitIp,
-        speedEnabled ? speedLimitMb * 1024 * 1024 : null,
+        speedEnabled ? Math.round(speedLimitMb * 1024 * 1024) : null,
         autoRelay,
       )
       await syncScan()
@@ -449,9 +459,10 @@ const NodeCheckPage = () => {
           disabled={!speedEnabled}
           sx={{ width: 120 }}
         >
+          <MenuItem value={0.5}>0.5 MB</MenuItem>
+          <MenuItem value={1}>1 MB</MenuItem>
+          <MenuItem value={2}>2 MB</MenuItem>
           <MenuItem value={5}>5 MB</MenuItem>
-          <MenuItem value={10}>10 MB</MenuItem>
-          <MenuItem value={20}>20 MB</MenuItem>
         </TextField>
         <TextField
           size="small"
