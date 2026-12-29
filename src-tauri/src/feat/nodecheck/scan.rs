@@ -391,6 +391,27 @@ fn is_transport_failure(outcome: Option<&Outcome>) -> bool {
     )
 }
 
+fn is_relay_transport_healthy(outcome: Option<&Outcome>) -> bool {
+    matches!(
+        outcome.map(|item| item.status),
+        Some(
+            ProbeStatus::GoogleOk
+                | ProbeStatus::GithubOk
+                | ProbeStatus::CaptchaOrRateLimit
+                | ProbeStatus::Blocked
+                | ProbeStatus::Consent
+                | ProbeStatus::Login
+                | ProbeStatus::HkRedirect
+                | ProbeStatus::RegionalDomain
+        )
+    )
+}
+
+fn is_relay_eligible(probe: &NodeProbe) -> bool {
+    probe.candidate
+        || (is_relay_transport_healthy(probe.google.as_ref()) && is_relay_transport_healthy(probe.github.as_ref()))
+}
+
 fn is_unstable_server(failed: usize, total: usize) -> bool {
     failed >= 2 && failed * 2 >= total
 }
@@ -553,7 +574,7 @@ async fn run_scan(
     let all_healthy_relays: Vec<RelayCandidate> = phase1_probes
         .iter()
         .filter_map(|probe| {
-            if !probe.candidate {
+            if !is_relay_eligible(probe) {
                 return None;
             }
             let proxy_map = direct_proxy_maps.get(&probe.node)?;
@@ -567,12 +588,18 @@ async fn run_scan(
                 .as_ref()
                 .and_then(|ip| ip.country.clone())
                 .or_else(|| relay::infer_country_from_name(&probe.node).map(str::to_owned));
+            let latency_ms = probe
+                .rank_key_ms
+                .or_else(|| probe.github.as_ref().and_then(|g| g.header_ms))
+                .unwrap_or(2000);
             Some(RelayCandidate {
                 name: probe.node.clone(),
                 server,
                 country,
-                latency_ms: probe.rank_key_ms.unwrap_or(2000),
+                latency_ms,
                 speed: probe.speed.clone(),
+                plain_ss: relay::is_plain_ss_proxy(proxy_map),
+                clean_exit: probe.candidate,
             })
         })
         .collect();
@@ -847,5 +874,68 @@ proxy-groups:
         assert!(is_unstable_server(2, 3));
         assert!(!is_unstable_server(1, 2));
         assert!(!is_unstable_server(1, 3));
+    }
+
+    #[test]
+    fn relay_eligibility_accepts_ip_blocked_fast_nodes_and_rejects_transport_or_cn_failures() {
+        let make_outcome = |status: ProbeStatus| Outcome {
+            status,
+            reason: status.reason().to_owned(),
+            http_code: Some(200),
+            final_url: String::new(),
+            header_ms: Some(60),
+            total_ms: 120,
+            sample_bytes: 0,
+            chain: Vec::new(),
+            observed_hk_domain: false,
+            observed_cn_domain: false,
+            error: None,
+        };
+        let make_probe = |candidate: bool, google: ProbeStatus, github: ProbeStatus| NodeProbe {
+            node: "n".into(),
+            candidate,
+            google: Some(make_outcome(google)),
+            github: Some(make_outcome(github)),
+            exit_ip: None,
+            speed: None,
+            relay: None,
+            rank_key_ms: Some(60),
+        };
+
+        assert!(is_relay_eligible(&make_probe(
+            true,
+            ProbeStatus::GoogleOk,
+            ProbeStatus::GithubOk
+        )));
+        assert!(is_relay_eligible(&make_probe(
+            false,
+            ProbeStatus::CaptchaOrRateLimit,
+            ProbeStatus::GithubOk
+        )));
+        assert!(is_relay_eligible(&make_probe(
+            false,
+            ProbeStatus::Blocked,
+            ProbeStatus::GithubOk
+        )));
+        assert!(!is_relay_eligible(&make_probe(
+            false,
+            ProbeStatus::Timeout,
+            ProbeStatus::GithubOk
+        )));
+        assert!(!is_relay_eligible(&make_probe(
+            false,
+            ProbeStatus::TlsError,
+            ProbeStatus::GithubOk
+        )));
+        assert!(!is_relay_eligible(&make_probe(
+            false,
+            ProbeStatus::CnRedirect,
+            ProbeStatus::GithubOk
+        )));
+        assert!(!is_relay_eligible(&make_probe(
+            false,
+            ProbeStatus::GoogleOk,
+            ProbeStatus::NetworkError
+        )));
     }
 }

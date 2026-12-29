@@ -98,6 +98,25 @@ pub struct RelayCandidate {
     pub country: Option<String>,
     pub latency_ms: u64,
     pub speed: Option<SpeedResult>,
+    pub plain_ss: bool,
+    pub clean_exit: bool,
+}
+
+pub fn is_plain_ss_proxy(proxy: &Mapping) -> bool {
+    let is_ss = proxy
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("ss"));
+    let has_plugin = proxy
+        .get("plugin")
+        .and_then(Value::as_str)
+        .is_some_and(|p| !p.is_empty());
+    let has_tls = proxy.get("tls").and_then(Value::as_bool) == Some(true);
+    is_ss && !has_plugin && !has_tls
+}
+
+pub fn protocol_penalty_ms(plain_ss: bool) -> u64 {
+    if plain_ss { 120 } else { 0 }
 }
 
 pub fn country_to_zone(country: &str) -> RelayZone {
@@ -246,6 +265,8 @@ pub fn speed_penalty_ms(speed: Option<&SpeedResult>) -> u64 {
         80
     } else if speed.mbps < 10.0 {
         30
+    } else if speed.mbps < 30.0 {
+        15
     } else {
         0
     }
@@ -261,7 +282,9 @@ pub fn select_relays_for_zone(candidates: &[RelayCandidate], target_zone: RelayZ
         .map(|candidate| {
             let score = zone_affinity_penalty_ms(candidate.country.as_deref(), target_zone)
                 .saturating_add(candidate.latency_ms)
-                .saturating_add(speed_penalty_ms(candidate.speed.as_ref()));
+                .saturating_add(speed_penalty_ms(candidate.speed.as_ref()))
+                .saturating_add(protocol_penalty_ms(candidate.plain_ss))
+                .saturating_add(if candidate.clean_exit { 0 } else { 15 });
             (score, candidate)
         })
         .collect();
@@ -442,7 +465,31 @@ mod tests {
                 first_byte_ms: Some(100),
                 error: None,
             }),
+            plain_ss: false,
+            clean_exit: true,
         }
+    }
+
+    #[test]
+    fn relay_scoring_allows_fast_dirty_hub_and_penalizes_plain_ss() {
+        let mut dirty_fast = cand("HK Dirty Fast", "hk1.example.com", Some("HK"), 50, Some(50.0));
+        dirty_fast.clean_exit = false;
+        let clean_slower = cand("HK Clean Slower", "hk2.example.com", Some("HK"), 90, Some(15.0));
+        let mut plain_ss = cand("HK Plain SS", "hk3.example.com", Some("HK"), 40, Some(50.0));
+        plain_ss.plain_ss = true;
+
+        // dirty_fast:   0 + 50 + 0  + 0   + 15 = 65
+        // clean_slower: 0 + 90 + 15 + 0   + 0  = 105
+        // plain_ss:     0 + 40 + 0  + 120 + 0  = 160
+        let picked = select_relays_for_zone(&[plain_ss, clean_slower, dirty_fast], RelayZone::EastAsia, 5);
+        assert_eq!(picked, vec!["HK Dirty Fast", "HK Clean Slower", "HK Plain SS"]);
+
+        let ss_map: Mapping = serde_yaml_ng::from_str("name: a\ntype: ss\n").unwrap();
+        let vless_map: Mapping = serde_yaml_ng::from_str("name: b\ntype: vless\n").unwrap();
+        let ss_plugin_map: Mapping = serde_yaml_ng::from_str("name: c\ntype: ss\nplugin: obfs\n").unwrap();
+        assert!(is_plain_ss_proxy(&ss_map));
+        assert!(!is_plain_ss_proxy(&vless_map));
+        assert!(!is_plain_ss_proxy(&ss_plugin_map));
     }
 
     #[test]
