@@ -34,9 +34,12 @@ import {
   startNodeScan,
   type NodeProbe,
   type ProbeStatus,
+  type RelayPool,
   type ScanSnapshot,
 } from '@/services/cmds'
 import { showNotice } from '@/services/notice-service'
+
+import { resetAppliedGroupSort } from './nodecheck-sort'
 
 type Tier = 'ok' | 'warn' | 'bad'
 
@@ -72,6 +75,7 @@ type StoredResults = {
   savedAt?: number
   nodes: string[]
   probes: NodeProbe[] | Record<string, NodeProbe>
+  relayPools?: RelayPool[]
   startedAt?: number
   profileUid?: string | null
 }
@@ -88,8 +92,10 @@ const loadStoredResults = (): ScanSnapshot | null => {
       startedAt,
       nodes: parsed.nodes,
       probes: Object.values(parsed.probes),
+      relayPools: parsed.relayPools ?? [],
       profileUid: parsed.profileUid ?? null,
       running: false,
+      phase: 'IDLE',
       error: null,
     }
   } catch (error) {
@@ -107,6 +113,7 @@ type ScanOptions = {
   withExitIp: boolean
   speedEnabled: boolean
   speedLimitMb: number
+  autoRelay: boolean
   sortBy: SortMode
 }
 
@@ -115,6 +122,7 @@ const DEFAULT_OPTIONS: ScanOptions = {
   withExitIp: true,
   speedEnabled: true,
   speedLimitMb: 10,
+  autoRelay: true,
   sortBy: 'latency',
 }
 
@@ -138,6 +146,7 @@ const NodeCheckPage = () => {
   const [withExitIp, setWithExitIp] = useState(options.withExitIp)
   const [speedEnabled, setSpeedEnabled] = useState(options.speedEnabled)
   const [speedLimitMb, setSpeedLimitMb] = useState(options.speedLimitMb)
+  const [autoRelay, setAutoRelay] = useState(options.autoRelay)
   const [sortBy, setSortBy] = useState<SortMode>(options.sortBy)
   const [applying, setApplying] = useState(false)
   const [starting, setStarting] = useState(false)
@@ -152,6 +161,7 @@ const NodeCheckPage = () => {
       withExitIp,
       speedEnabled,
       speedLimitMb,
+      autoRelay,
       sortBy,
     }
     try {
@@ -159,7 +169,7 @@ const NodeCheckPage = () => {
     } catch (error) {
       console.error('保存检测选项失败', error)
     }
-  }, [timeoutMs, withExitIp, speedEnabled, speedLimitMb, sortBy])
+  }, [timeoutMs, withExitIp, speedEnabled, speedLimitMb, autoRelay, sortBy])
 
   const syncScan = useCallback(async () => {
     const id = ++requestRef.current
@@ -243,6 +253,7 @@ const NodeCheckPage = () => {
         timeoutMs,
         withExitIp,
         speedEnabled ? speedLimitMb * 1024 * 1024 : null,
+        autoRelay,
       )
       await syncScan()
     } catch (error) {
@@ -272,7 +283,18 @@ const NodeCheckPage = () => {
         candidates.map((node) => ({
           node,
           country: probes[node]?.exitIp?.country ?? null,
+          relay: probes[node]?.relay
+            ? {
+                originalNode: probes[node].relay.originalNode,
+                group: probes[node].relay.group,
+              }
+            : null,
         })),
+        snapshot.relayPools ?? [],
+      )
+      resetAppliedGroupSort(
+        snapshot.profileUid,
+        groups.map((group) => group.name),
       )
       showNotice.success(
         '节点组已写入',
@@ -383,6 +405,15 @@ const NodeCheckPage = () => {
           }
           label="下载测速"
         />
+        <FormControlLabel
+          control={
+            <Switch
+              checked={autoRelay}
+              onChange={(event) => setAutoRelay(event.target.checked)}
+            />
+          }
+          label="自动中转抢救"
+        />
         <TextField
           size="small"
           select
@@ -431,7 +462,9 @@ const NodeCheckPage = () => {
             value={total ? (done / total) * 100 : 0}
           />
           <Typography variant="caption" color="text.secondary">
-            {done}/{total} 已完成 · 可切到其他页面继续检测
+            {snapshot?.phase === 'RELAY_RESCUE'
+              ? `直连检测完成，正在自动中转抢救不可达节点（${done}/${total}）…`
+              : `${done}/${total} 已完成 · 可切到其他页面继续检测`}
           </Typography>
         </Box>
       )}
@@ -507,6 +540,14 @@ const NodeCheckPage = () => {
                   >
                     {node}
                   </Typography>
+                  {probe?.relay && (
+                    <Chip
+                      size="small"
+                      variant="outlined"
+                      color="secondary"
+                      label={`中转 · ${probe.relay.via}`}
+                    />
+                  )}
                   {probe?.google && (
                     <Chip
                       size="small"
@@ -599,6 +640,20 @@ const NodeCheckPage = () => {
                         · 用时 {fmtMs(probe.speed.elapsedMs)} · 首字节{' '}
                         {fmtMs(probe.speed.firstByteMs)}
                         {probe.speed.error ? ` · ${probe.speed.error}` : ''}
+                      </Typography>
+                    )}
+                    {probe.relay && (
+                      <Typography variant="caption" color="secondary">
+                        中转抢救：原节点 {probe.relay.originalNode} · 首选前置{' '}
+                        {probe.relay.via} · 故障转移组 {probe.relay.group}
+                        {(() => {
+                          const pool = snapshot?.relayPools?.find(
+                            (item) => item.group === probe.relay?.group,
+                          )
+                          return pool?.relays.length
+                            ? `（备选池：${pool.relays.join(' → ')}）`
+                            : ''
+                        })()}
                       </Typography>
                     )}
                     <Typography variant="caption" color="text.secondary">

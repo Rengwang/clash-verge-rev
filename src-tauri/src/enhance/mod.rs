@@ -682,7 +682,7 @@ fn builtin_hy_alpn(mut config: Mapping) -> Mapping {
     config
 }
 
-fn cleanup_proxy_groups(mut config: Mapping) -> Mapping {
+pub(crate) fn cleanup_proxy_groups(mut config: Mapping) -> Mapping {
     // built-in proxies docs: https://wiki.metacubex.one/config/proxies/built-in
     const BUILTIN_POLICIES: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE"];
 
@@ -937,7 +937,8 @@ pub async fn enhance(
         ChainType::Groups(groups) if !profile_uid.is_empty() => Some(&groups.prepend),
         _ => None,
     };
-    let region_names = nodecheck_groups.map(|groups| crate::feat::overlay_nodecheck_groups(&mut config, groups));
+    let region_names =
+        nodecheck_groups.map(|groups| crate::feat::overlay_nodecheck_groups(&mut config, profile_uid, groups));
     let mut config = cleanup_proxy_groups(config);
     if let Some(names) = region_names {
         crate::feat::allow_empty_nodecheck_groups(&mut config, &names);

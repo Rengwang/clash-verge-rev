@@ -8,6 +8,7 @@ import { commands } from './bindings'
 import type {
   GroupSummary,
   DownloadEvent,
+  RelayPool,
   ScanSnapshot,
   VettedNode,
   JsonValue,
@@ -514,6 +515,10 @@ export type {
   NodeProbe,
   Outcome,
   ProbeStatus,
+  RelayMeta,
+  RelayPool,
+  RelaySpec,
+  ScanPhase,
   ScanSnapshot,
   VettedNode,
 } from './bindings'
@@ -523,8 +528,14 @@ export async function startNodeScan(
   timeoutMs: number,
   withExitIp: boolean,
   speedLimitBytes: number | null,
+  autoRelay: boolean,
 ): Promise<void> {
-  await commands.startNodeScan(timeoutMs, withExitIp, speedLimitBytes)
+  await commands.startNodeScan(
+    timeoutMs,
+    withExitIp,
+    speedLimitBytes,
+    autoRelay,
+  )
 }
 
 export async function getNodeScanState(): Promise<ScanSnapshot> {
@@ -538,6 +549,7 @@ export async function clearNodeScanState(): Promise<void> {
 export async function applyNodeGroups(
   profileUid: string,
   nodes: VettedNode[],
+  relayPools: RelayPool[],
 ): Promise<GroupSummary[]> {
-  return commands.applyNodeGroups(profileUid, nodes)
+  return commands.applyNodeGroups(profileUid, nodes, relayPools)
 }

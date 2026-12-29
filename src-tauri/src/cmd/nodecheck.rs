@@ -3,8 +3,13 @@ use crate::feat;
 
 #[tauri::command]
 #[specta::specta]
-pub async fn start_node_scan(timeout_ms: u64, with_exit_ip: bool, speed_limit_bytes: Option<u64>) -> CmdResult {
-    feat::start_scan(timeout_ms, with_exit_ip, speed_limit_bytes)
+pub async fn start_node_scan(
+    timeout_ms: u64,
+    with_exit_ip: bool,
+    speed_limit_bytes: Option<u64>,
+    auto_relay: bool,
+) -> CmdResult {
+    feat::start_scan(timeout_ms, with_exit_ip, speed_limit_bytes, auto_relay)
         .await
         .stringify_err()
 }
@@ -26,6 +31,9 @@ pub fn clear_node_scan_state() -> CmdResult {
 pub async fn apply_node_groups(
     profile_uid: std::string::String,
     nodes: Vec<feat::VettedNode>,
+    relay_pools: Vec<feat::RelayPool>,
 ) -> CmdResult<Vec<feat::GroupSummary>> {
-    feat::apply_groups(profile_uid, nodes).await.stringify_err()
+    feat::apply_groups(profile_uid, nodes, relay_pools)
+        .await
+        .stringify_err()
 }

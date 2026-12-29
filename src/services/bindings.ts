@@ -188,17 +188,27 @@ export const commands = {
     timeoutMs: number,
     withExitIp: boolean,
     speedLimitBytes: number | null,
+    autoRelay: boolean,
   ) =>
     __TAURI_INVOKE<null>('start_node_scan', {
       timeoutMs,
       withExitIp,
       speedLimitBytes,
+      autoRelay,
     }),
   getNodeScanState: () =>
     __TAURI_INVOKE<ScanSnapshot_Serialize>('get_node_scan_state'),
   clearNodeScanState: () => __TAURI_INVOKE<null>('clear_node_scan_state'),
-  applyNodeGroups: (profileUid: string, nodes: VettedNode_Deserialize[]) =>
-    __TAURI_INVOKE<GroupSummary[]>('apply_node_groups', { profileUid, nodes }),
+  applyNodeGroups: (
+    profileUid: string,
+    nodes: VettedNode_Deserialize[],
+    relayPools: RelayPool[],
+  ) =>
+    __TAURI_INVOKE<GroupSummary[]>('apply_node_groups', {
+      profileUid,
+      nodes,
+      relayPools,
+    }),
 }
 
 /* Types */
@@ -691,6 +701,7 @@ export type NodeProbe_Deserialize = {
   candidate: boolean
   /**  Sort key for the latency ranking: Google header latency. */
   rankKeyMs?: number | null
+  relay?: RelayMeta | null
 }
 
 /**  Everything known about one node after a scan. */
@@ -703,6 +714,7 @@ export type NodeProbe_Serialize = {
   candidate: boolean
   /**  Sort key for the latency ranking: Google header latency. */
   rankKeyMs: number | null
+  relay?: RelayMeta
 }
 
 export type NoticeStatus =
@@ -1142,6 +1154,23 @@ export type ProxyViewV1_Serialize = {
   providers: ProxyProviderView_Serialize[]
 }
 
+/**  Relay metadata attached to a node rescued through a front-proxy chain. */
+export type RelayMeta = {
+  originalNode: string
+  via: string
+  group: string
+}
+
+export type RelayPool = {
+  group: string
+  relays: string[]
+}
+
+export type RelaySpec = {
+  originalNode: string
+  group: string
+}
+
 export type RunStateView = RunStateView_Serialize | RunStateView_Deserialize
 
 export type RunStateView_Deserialize = {
@@ -1178,23 +1207,29 @@ export type SaveProxyPortsOutcome =
   | { status: 'saved' }
   | { status: 'conflict'; port: number; transport: ListenerTransport }
 
+export type ScanPhase = 'IDLE' | 'DIRECT' | 'RELAY_RESCUE'
+
 export type ScanSnapshot = ScanSnapshot_Serialize | ScanSnapshot_Deserialize
 
 export type ScanSnapshot_Deserialize = {
   running: boolean
+  phase: ScanPhase
   profileUid?: string | null
   nodes: string[]
   startedAt: number
   probes: NodeProbe_Deserialize[]
+  relayPools: RelayPool[]
   error?: string | null
 }
 
 export type ScanSnapshot_Serialize = {
   running: boolean
+  phase: ScanPhase
   profileUid: string | null
   nodes: string[]
   startedAt: number
   probes: NodeProbe_Serialize[]
+  relayPools: RelayPool[]
   error: string | null
 }
 
@@ -1343,11 +1378,13 @@ export type VettedNode = VettedNode_Serialize | VettedNode_Deserialize
 export type VettedNode_Deserialize = {
   node: string
   country?: string | null
+  relay?: RelaySpec | null
 }
 
 export type VettedNode_Serialize = {
   node: string
   country: string | null
+  relay: RelaySpec | null
 }
 
 export type WebDavFile = {

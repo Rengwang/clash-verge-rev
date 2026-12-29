@@ -117,6 +117,15 @@ pub struct SpeedResult {
     pub error: Option<String>,
 }
 
+/// Relay metadata attached to a node rescued through a front-proxy chain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayMeta {
+    pub original_node: String,
+    pub via: String,
+    pub group: String,
+}
+
 /// Everything known about one node after a scan.
 #[derive(Clone, Debug, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
@@ -129,6 +138,8 @@ pub struct NodeProbe {
     pub candidate: bool,
     /// Sort key for the latency ranking: Google header latency.
     pub rank_key_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayMeta>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -585,6 +596,7 @@ pub async fn probe_node(
         speed: None,
         candidate: false,
         rank_key_ms: None,
+        relay: None,
     };
 
     let Ok(client) = client_for_port(port) else {

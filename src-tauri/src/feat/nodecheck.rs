@@ -1,4 +1,5 @@
 mod google;
+mod relay;
 mod scan;
 
 use std::collections::{HashMap, HashSet};
@@ -10,6 +11,7 @@ use serde_yaml_ng::{Mapping, Value};
 
 use crate::config::{Config, profiles::PROFILE_WRITE_LOCK};
 
+pub use relay::{ProfileRelayManifest, RelayClone, RelayPool, RelaySpec};
 pub use scan::{ScanSnapshot, clear_scan, scan_snapshot, start_scan};
 
 const GROUP_PURE: &str = "🌟 纯净节点";
@@ -18,6 +20,7 @@ const GROUP_GOOGLE: &str = "Google";
 const GROUP_ALL: &str = "⚡ 全部节点";
 const REGION_GROUPS: [&str; 7] = ["美国", "台湾", "新加坡", "日本", "香港", "多国", "俄罗斯"];
 const CLEAN_REGIONS: [&str; 5] = ["美国", "台湾", "新加坡", "日本", "多国"];
+const GOOGLE_REGIONS: [&str; 6] = ["美国", "台湾", "新加坡", "日本", "香港", "多国"];
 const REGIONAL_SELECTORS: [&str; 2] = [GROUP_CLAUDE, GROUP_GOOGLE];
 const MULTI_COUNTRIES: [&str; 8] = ["GB", "CA", "ES", "IN", "TR", "IT", "NL", "DE"];
 const METADATA_FILTER: &str = r"(?i)^[^A-Za-z0-9\p{Han}]*(?:剩余流量|已用流量|总流量|距离下次重置剩余|下次重置|套餐到期|到期时间|订阅到期|重置时间|官网|官方频道|官方群|跳转域名|traffic remaining|expires?|expiry)(?:\s*[:：]|$)|请勿连接|请勿选择";
@@ -31,6 +34,8 @@ static METADATA: LazyLock<regex::Regex> =
 pub struct VettedNode {
     pub node: String,
     pub country: Option<String>,
+    #[serde(default)]
+    pub relay: Option<RelaySpec>,
 }
 
 #[derive(Debug, Clone, Serialize, specta::Type)]
@@ -277,7 +282,7 @@ fn plan_groups(entries: &[VettedNode], available: &HashMap<String, Option<String
     pure.entry(key("use")).or_insert_with(|| Value::Sequence(Vec::new()));
     let mut planned = vec![
         Value::Mapping(pure),
-        Value::Mapping(selector(GROUP_GOOGLE, CLEAN_REGIONS.map(key))),
+        Value::Mapping(selector(GROUP_GOOGLE, GOOGLE_REGIONS.map(key))),
     ];
     let mut summaries = vec![
         GroupSummary {
@@ -286,7 +291,7 @@ fn plan_groups(entries: &[VettedNode], available: &HashMap<String, Option<String
         },
         GroupSummary {
             name: GROUP_GOOGLE.into(),
-            members: CLEAN_REGIONS.len(),
+            members: GOOGLE_REGIONS.len(),
         },
     ];
     for name in REGION_GROUPS {
@@ -302,7 +307,21 @@ fn plan_groups(entries: &[VettedNode], available: &HashMap<String, Option<String
     (planned, summaries)
 }
 
-pub(crate) fn overlay_nodecheck_groups(config: &mut Mapping, saved: &[Value]) -> Vec<String> {
+pub(crate) fn overlay_nodecheck_groups(config: &mut Mapping, profile_uid: &str, saved: &[Value]) -> Vec<String> {
+    let manifest = if profile_uid.is_empty() {
+        ProfileRelayManifest::default()
+    } else {
+        relay::load_profile_manifest(profile_uid)
+    };
+    overlay_nodecheck_groups_with_manifest(config, saved, &manifest)
+}
+
+pub(crate) fn overlay_nodecheck_groups_with_manifest(
+    config: &mut Mapping,
+    saved: &[Value],
+    manifest: &ProfileRelayManifest,
+) -> Vec<String> {
+    let relay_groups = relay::apply_relay_overlay(config, manifest);
     let saved_pure = saved
         .iter()
         .find(|group| group_name(group) == Some(GROUP_PURE))
@@ -329,6 +348,7 @@ pub(crate) fn overlay_nodecheck_groups(config: &mut Mapping, saved: &[Value]) ->
             .map(|node| VettedNode {
                 node: node.into(),
                 country: None,
+                relay: None,
             })
             .collect()
     };
@@ -338,6 +358,7 @@ pub(crate) fn overlay_nodecheck_groups(config: &mut Mapping, saved: &[Value]) ->
     // Names in the extension identify regions. Only the effective group name changes on a collision.
     let aliases = runtime_group_names(config);
     let parents = CLEAN_REGIONS.map(|region| key(&aliases[region]));
+    let google_parents = GOOGLE_REGIONS.map(|region| key(&aliases[region]));
     let google_name = &aliases[GROUP_GOOGLE];
     for group in &mut groups {
         match group_name(group) {
@@ -354,9 +375,11 @@ pub(crate) fn overlay_nodecheck_groups(config: &mut Mapping, saved: &[Value]) ->
                 );
                 *group = Value::Mapping(pure);
             }
-            Some(name) if REGIONAL_SELECTORS.contains(&name) => {
-                let name = if name == GROUP_GOOGLE { google_name } else { name };
-                *group = Value::Mapping(selector(name, parents.clone()));
+            Some(GROUP_GOOGLE) => {
+                *group = Value::Mapping(selector(google_name, google_parents.clone()));
+            }
+            Some(GROUP_CLAUDE) => {
+                *group = Value::Mapping(selector(GROUP_CLAUDE, parents.clone()));
             }
             Some(name) if REGION_GROUPS.contains(&name) => {
                 let effective_name = &aliases[name];
@@ -373,12 +396,11 @@ pub(crate) fn overlay_nodecheck_groups(config: &mut Mapping, saved: &[Value]) ->
 
     let original = config.remove("proxy-groups");
     if let Some(Value::Sequence(original)) = original {
-        groups.extend(
-            original
-                .into_iter()
-                .filter(|group| !group_name(group).is_some_and(is_saved_group)),
-        );
+        groups.extend(original.into_iter().filter(|group| {
+            !group_name(group).is_some_and(|name| is_saved_group(name) || relay::is_relay_group(name))
+        }));
     }
+    groups.extend(relay_groups);
     config.insert(key("proxy-groups"), Value::Sequence(groups));
     google::apply_rules(config, google_name);
     REGION_GROUPS.map(|region| aliases[region].clone()).into()
@@ -405,7 +427,11 @@ pub(crate) fn allow_empty_nodecheck_groups(config: &mut Mapping, regions: &[Stri
     }
 }
 
-pub async fn apply_groups(profile_uid: String, entries: Vec<VettedNode>) -> Result<Vec<GroupSummary>> {
+pub async fn apply_groups(
+    profile_uid: String,
+    entries: Vec<VettedNode>,
+    relay_pools: Vec<RelayPool>,
+) -> Result<Vec<GroupSummary>> {
     let _profile_write = PROFILE_WRITE_LOCK.lock().await;
     if scan_snapshot().running {
         bail!("请等待本次检测结束");
@@ -421,16 +447,51 @@ pub async fn apply_groups(profile_uid: String, entries: Vec<VettedNode>) -> Resu
         .ok_or_else(|| anyhow!("当前订阅未绑定「分组」扩展"))?
         .to_string();
     let config = scan::runtime_mapping().await?;
-    let available = scan::available_nodes(&config).await?;
+    let mut available = scan::available_nodes(&config).await?;
+    let direct_set: HashSet<String> = scan::direct_names(&config).map(str::to_owned).collect();
+
+    let mut used_groups = HashSet::new();
+    let mut clones = Vec::new();
+    for entry in &entries {
+        if let Some(spec) = &entry.relay
+            && direct_set.contains(&spec.original_node)
+        {
+            used_groups.insert(spec.group.clone());
+            clones.push(RelayClone {
+                name: entry.node.clone(),
+                source: spec.original_node.clone(),
+                group: spec.group.clone(),
+            });
+        }
+    }
+    let pools: Vec<RelayPool> = relay_pools
+        .into_iter()
+        .filter(|pool| !pool.relays.is_empty() && used_groups.contains(&pool.group))
+        .collect();
+    let active_groups: HashSet<String> = pools.iter().map(|pool| pool.group.clone()).collect();
+    clones.retain(|clone| active_groups.contains(&clone.group));
+    for clone in &clones {
+        available.insert(clone.name.clone(), None);
+    }
+    let manifest = ProfileRelayManifest { pools, clones };
+
     let (groups, summaries) = plan_groups(&entries, &available);
     let existing = crate::cmd::read_profile_file(groups_uid.clone())
         .await
         .map_err(|error| anyhow!("读取分组扩展失败：{error}"))?;
     let root = update_extension(&existing, groups)?;
-    let outcome = crate::cmd::save_profile::save_profile_file_locked(groups_uid, serde_yaml_ng::to_string(&root)?)
-        .await
-        .map_err(|error| anyhow!("保存分组扩展失败：{error}"))?;
+    let prev_manifest = relay::save_profile_manifest(&profile_uid, Some(manifest))?;
+    let save_result =
+        crate::cmd::save_profile::save_profile_file_locked(groups_uid, serde_yaml_ng::to_string(&root)?).await;
+    let outcome = match save_result {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let _ = relay::save_profile_manifest(&profile_uid, prev_manifest);
+            return Err(anyhow!("保存分组扩展失败：{error}"));
+        }
+    };
     if !outcome.is_valid() {
+        let _ = relay::save_profile_manifest(&profile_uid, prev_manifest);
         bail!("分组扩展未通过校验：{outcome}");
     }
     Ok(summaries)
@@ -481,6 +542,7 @@ proxy-groups:
         let entries = ["台湾 B", "台湾"].map(|node| VettedNode {
             node: node.into(),
             country: Some("TW".into()),
+            relay: None,
         });
         let available = scan::direct_names(&original)
             .map(|name| (name.to_owned(), None))
@@ -491,7 +553,7 @@ proxy-groups:
             .as_sequence()
             .ok_or_else(|| anyhow!("missing prepend"))?;
         let mut runtime = original.clone();
-        let regions = overlay_nodecheck_groups(&mut runtime, saved);
+        let regions = overlay_nodecheck_groups_with_manifest(&mut runtime, saved, &ProfileRelayManifest::default());
         allow_empty_nodecheck_groups(&mut runtime, &regions);
 
         assert_eq!(runtime.get("proxies"), original.get("proxies"));
@@ -506,7 +568,11 @@ proxy-groups:
         );
         assert_eq!(rendered[0]["proxies"], rendered[3]["proxies"]);
         assert_eq!(rendered[1]["proxies"][1], key("台湾（体检） 3"));
-        assert_eq!(rendered[9]["proxies"], rendered[1]["proxies"]);
+        assert_eq!(rendered[1]["proxies"][4], key("香港（体检）"));
+        assert_eq!(
+            rendered[9]["proxies"],
+            Value::Sequence(["美国", "台湾（体检） 3", "新加坡", "日本", "多国"].map(key).into())
+        );
         assert_eq!(group_name(&rendered[1]), Some("Google（体检）"));
         assert_eq!(runtime["rules"][0], key("GEOSITE,google,Google（体检）"));
         assert_eq!(group_name(&rendered[6]), Some("香港（体检）"));
@@ -520,13 +586,15 @@ proxy-groups:
     fn old_nested_pure_selection_survives_until_a_ranked_result_is_applied() -> Result<()> {
         let saved = [Value::Mapping(selector(GROUP_PURE, CLEAN_REGIONS.map(key)))];
         let mut runtime: Mapping = serde_yaml_ng::from_str("proxies: [{name: 台湾, type: ss}]")?;
-        let empty_names = overlay_nodecheck_groups(&mut runtime, &saved);
+        let empty_names =
+            overlay_nodecheck_groups_with_manifest(&mut runtime, &saved, &ProfileRelayManifest::default());
         allow_empty_nodecheck_groups(&mut runtime, &empty_names);
         assert_eq!(runtime["proxy-groups"][0]["proxies"][1], key("台湾（体检）"));
         assert_eq!(group_name(&runtime["proxy-groups"][1]), Some(GROUP_GOOGLE));
 
         let (ranked, _) = plan_groups(&[], &HashMap::new());
-        let empty_names = overlay_nodecheck_groups(&mut runtime, &ranked);
+        let empty_names =
+            overlay_nodecheck_groups_with_manifest(&mut runtime, &ranked, &ProfileRelayManifest::default());
         allow_empty_nodecheck_groups(&mut runtime, &empty_names);
         let pure = &runtime["proxy-groups"][0];
         assert_eq!(pure["proxies"], Value::Sequence(Vec::new()));
@@ -541,26 +609,32 @@ proxy-groups:
             VettedNode {
                 node: "US second".into(),
                 country: Some("US".into()),
+                relay: None,
             },
             VettedNode {
                 node: "US first".into(),
                 country: Some("US".into()),
+                relay: None,
             },
             VettedNode {
                 node: "US exit HK".into(),
                 country: Some("HK".into()),
+                relay: None,
             },
             VettedNode {
                 node: "🇷🇺 Moscow".into(),
                 country: None,
+                relay: None,
             },
             VettedNode {
                 node: "🇨🇦 Toronto".into(),
                 country: None,
+                relay: None,
             },
             VettedNode {
                 node: "Unclassified".into(),
                 country: Some("FR".into()),
+                relay: None,
             },
         ];
         let nodes = entries.iter().map(|entry| (entry.node.clone(), None)).collect();
@@ -575,7 +649,7 @@ proxy-groups:
         let mut refreshed: Mapping = serde_yaml_ng::from_str(
             "proxies: [{name: US new, type: ss}, {name: US first, type: ss}, {name: US exit HK, type: ss}, {name: 🇷🇺 Moscow, type: ss}, {name: 🇨🇦 Toronto, type: ss}, {name: Unclassified, type: ss}]\nproxy-groups: [{name: 美国, type: url-test, proxies: [US new]}, {name: custom}]\n",
         )?;
-        overlay_nodecheck_groups(&mut refreshed, saved);
+        overlay_nodecheck_groups_with_manifest(&mut refreshed, saved, &ProfileRelayManifest::default());
         let groups = refreshed["proxy-groups"]
             .as_sequence()
             .ok_or_else(|| anyhow!("missing groups"))?;
@@ -597,9 +671,9 @@ proxy-groups:
                 "custom"
             ],
         );
-        assert_eq!(members(1), members(9));
+        assert_eq!(members(1), Some(Value::Sequence(GOOGLE_REGIONS.map(key).into())));
+        assert_eq!(members(9), Some(Value::Sequence(CLEAN_REGIONS.map(key).into())));
         assert_eq!(group_name(&saved[1]), Some(GROUP_GOOGLE));
-        assert_eq!(members(1), Some(Value::Sequence(CLEAN_REGIONS.map(key).into())));
         assert_eq!(
             saved[0]["proxies"],
             Value::Sequence(entries.each_ref().map(|entry| key(&entry.node)).into())
@@ -622,6 +696,77 @@ proxy-groups:
         assert_eq!(groups[10].get("include-all"), Some(&Value::Bool(true)));
         assert_eq!(extension["delete"], Value::Sequence(vec![key("old")]));
         assert_eq!(group_name(&extension["append"][0]), Some("also-custom"));
+        Ok(())
+    }
+
+    #[test]
+    fn relay_clones_flow_through_plan_overlay_and_cleanup() -> Result<()> {
+        let manifest = ProfileRelayManifest {
+            pools: vec![RelayPool {
+                group: "🔁 中转-亚太".into(),
+                relays: vec!["日本 A".into(), "香港 A".into()],
+            }],
+            clones: vec![RelayClone {
+                name: "台湾 [中转]".into(),
+                source: "台湾".into(),
+                group: "🔁 中转-亚太".into(),
+            }],
+        };
+        let entries = [
+            VettedNode {
+                node: "日本 A".into(),
+                country: Some("JP".into()),
+                relay: None,
+            },
+            VettedNode {
+                node: "台湾 [中转]".into(),
+                country: Some("TW".into()),
+                relay: Some(RelaySpec {
+                    original_node: "台湾".into(),
+                    group: "🔁 中转-亚太".into(),
+                }),
+            },
+        ];
+        let available = HashMap::from([
+            ("日本 A".to_owned(), None),
+            ("香港 A".to_owned(), None),
+            ("台湾 [中转]".to_owned(), None),
+        ]);
+        let (planned, _) = plan_groups(&entries, &available);
+        let extension = update_extension("prepend: []", planned)?;
+        let saved = extension["prepend"]
+            .as_sequence()
+            .ok_or_else(|| anyhow!("missing prepend"))?;
+
+        let mut runtime: Mapping = serde_yaml_ng::from_str(
+            r"
+proxies:
+  - {name: 日本 A, type: ss, server: jp.example.com, port: 443}
+  - {name: 香港 A, type: ss, server: hk.example.com, port: 443}
+  - {name: 台湾, type: ss, server: tw.example.com, port: 443}
+proxy-groups:
+  - {name: 🔁 中转-亚太, type: fallback, proxies: [旧节点]}
+",
+        )?;
+        let regions = overlay_nodecheck_groups_with_manifest(&mut runtime, saved, &manifest);
+        let mut runtime = crate::enhance::cleanup_proxy_groups(runtime);
+        allow_empty_nodecheck_groups(&mut runtime, &regions);
+
+        let groups = runtime["proxy-groups"]
+            .as_sequence()
+            .ok_or_else(|| anyhow!("missing groups"))?;
+        let tw_group = groups.iter().find(|g| group_name(g) == Some("台湾（体检）")).unwrap();
+        assert_eq!(tw_group["proxies"], Value::Sequence(vec![key("台湾 [中转]")]));
+
+        let relay_groups: Vec<_> = groups
+            .iter()
+            .filter(|g| group_name(g) == Some("🔁 中转-亚太"))
+            .collect();
+        assert_eq!(relay_groups.len(), 1);
+        assert_eq!(
+            relay_groups[0]["proxies"],
+            Value::Sequence(vec![key("日本 A"), key("香港 A")])
+        );
         Ok(())
     }
 }

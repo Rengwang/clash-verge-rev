@@ -10,7 +10,7 @@ Google 跳转到 `google.com.hk` 会单独记录，仅香港节点可接受该�
 
 手动「应用分组」按当前排序写入地区组。组顺序为纯净、Google、美国、台湾、新加坡、
 日本、香港、多国、俄罗斯、Claude、全部节点。纯净直接保存体检当前排序下通过的节点。
-Claude 和 Google 仅引用美国、台湾、新加坡、日本及多国。全部节点随订阅更新，并过滤订阅信息条目。所有专用组都是手选组。
+Google 引用美国、台湾、新加坡、日本、香港及多国；Claude 仅引用美国、台湾、新加坡、日本及多国。全部节点随订阅更新，并过滤订阅信息条目。所有专用组都是手选组。
 
 ## 新增文件（上游不存在，rebase 不会冲突）
 
@@ -20,8 +20,11 @@ Claude 和 Google 仅引用美国、台湾、新加坡、日本及多国。全�
 | `src-tauri/src/cmd/nodecheck.rs` | 启动检测、查询或清空报告、写入分组 |
 | `src-tauri/src/feat/nodecheck.rs` | 地区分组、旧分组迁移及分组扩展写入 |
 | `src-tauri/src/feat/nodecheck/google.rs` | Google 服务分流规则，在订阅脚本执行后加入运行配置 |
-| `src-tauri/src/feat/nodecheck/scan.rs` | 独立 Mihomo 进程、回环测试入口及后台扫描状态 |
+| `src-tauri/src/feat/nodecheck/relay.rs` | 分区加权自动中转评分、5 节点高可用 `fallback` 池及运行时 `[中转]` 克隆叠加 |
+| `src-tauri/src/feat/nodecheck/scan.rs` | 独立 Mihomo 进程、回环测试入口、二阶段自动中转抢救及后台扫描状态 |
 | `src/pages/nodecheck.tsx` | 「节点体检」页面 |
+| `src/pages/nodecheck-sort.ts` | 应用体检分组时重置对应代理组的面板排序状态 |
+| `src/pages/nodecheck-sort.test.ts` | 排序重置逻辑单元测试 |
 | `src-tauri/tauri.local.conf.json` | 构建期覆盖：关闭 updater 产物、把更新地址指向本 fork |
 | `scripts/local/build.sh` | 带覆盖配置的本地构建脚本 |
 | `LOCAL_CHANGES.md` | 本文件 |
@@ -60,6 +63,10 @@ bash scripts/local/build.sh
 
 - 扫描在独立的 Mihomo 进程运行，切换标签页或刷新订阅不影响扫描。切换订阅后，
   回到原订阅才能写入旧报告。
+- 开启「自动中转抢救」时，第一阶段始终只测原始直连节点（先剥离历史 `[中转]` 克隆），
+  若原节点恢复直连则不再产生中转克隆；对超时/网络/TLS 失败的节点，按目标大区（亚太/欧洲/北美/全球）
+  结合区域亲和度、延迟、速度与不同服务器 IP 多样性选出最多 5 个健康节点组成 `fallback` 故障转移池，
+  第二阶段验证通过后以 `<原节点> [中转]` 加入候选并写入 `nodecheck-relays.json`。
 - 分组结果保存在当前订阅的「分组」扩展。应用时保留无关扩展条目，订阅刷新不会写回检测名单。
   当订阅移除已通过的节点时，运行中的组只显示仍可用的节点。
 - 地区组或 Google 组与节点同名时，运行配置给该组加「体检」后缀，保留原始节点名和已保存的候选名单。
