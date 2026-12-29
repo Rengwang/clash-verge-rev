@@ -68,11 +68,27 @@ pub struct RelayClone {
     pub group: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileRelayManifest {
     pub pools: Vec<RelayPool>,
     pub clones: Vec<RelayClone>,
+    #[serde(default = "default_true")]
+    pub strip_subscription_groups: bool,
+}
+
+impl Default for ProfileRelayManifest {
+    fn default() -> Self {
+        Self {
+            pools: Vec::new(),
+            clones: Vec::new(),
+            strip_subscription_groups: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -309,7 +325,7 @@ pub fn save_profile_manifest(
     let previous = all.get(profile_uid).cloned();
 
     match manifest {
-        Some(m) if !m.clones.is_empty() => {
+        Some(m) if !m.clones.is_empty() || !m.strip_subscription_groups => {
             all.insert(profile_uid.to_owned(), m);
         }
         _ => {
@@ -482,6 +498,7 @@ proxies:
         .unwrap();
 
         let manifest = ProfileRelayManifest {
+            strip_subscription_groups: true,
             pools: vec![
                 RelayPool {
                     group: GROUP_EAST_ASIA.into(),

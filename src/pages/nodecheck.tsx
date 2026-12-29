@@ -114,6 +114,7 @@ type ScanOptions = {
   speedEnabled: boolean
   speedLimitMb: number
   autoRelay: boolean
+  stripSubscriptionGroups: boolean
   sortBy: SortMode
 }
 
@@ -123,6 +124,7 @@ const DEFAULT_OPTIONS: ScanOptions = {
   speedEnabled: true,
   speedLimitMb: 10,
   autoRelay: true,
+  stripSubscriptionGroups: true,
   sortBy: 'latency',
 }
 
@@ -147,6 +149,9 @@ const NodeCheckPage = () => {
   const [speedEnabled, setSpeedEnabled] = useState(options.speedEnabled)
   const [speedLimitMb, setSpeedLimitMb] = useState(options.speedLimitMb)
   const [autoRelay, setAutoRelay] = useState(options.autoRelay)
+  const [stripSubscriptionGroups, setStripSubscriptionGroups] = useState(
+    options.stripSubscriptionGroups,
+  )
   const [sortBy, setSortBy] = useState<SortMode>(options.sortBy)
   const [applying, setApplying] = useState(false)
   const [starting, setStarting] = useState(false)
@@ -162,6 +167,7 @@ const NodeCheckPage = () => {
       speedEnabled,
       speedLimitMb,
       autoRelay,
+      stripSubscriptionGroups,
       sortBy,
     }
     try {
@@ -169,7 +175,15 @@ const NodeCheckPage = () => {
     } catch (error) {
       console.error('保存检测选项失败', error)
     }
-  }, [timeoutMs, withExitIp, speedEnabled, speedLimitMb, autoRelay, sortBy])
+  }, [
+    timeoutMs,
+    withExitIp,
+    speedEnabled,
+    speedLimitMb,
+    autoRelay,
+    stripSubscriptionGroups,
+    sortBy,
+  ])
 
   const syncScan = useCallback(async () => {
     const id = ++requestRef.current
@@ -291,6 +305,7 @@ const NodeCheckPage = () => {
             : null,
         })),
         snapshot.relayPools ?? [],
+        stripSubscriptionGroups,
       )
       resetAppliedGroupSort(
         snapshot.profileUid,
@@ -413,6 +428,17 @@ const NodeCheckPage = () => {
             />
           }
           label="自动中转抢救"
+        />
+        <FormControlLabel
+          control={
+            <Switch
+              checked={stripSubscriptionGroups}
+              onChange={(event) =>
+                setStripSubscriptionGroups(event.target.checked)
+              }
+            />
+          }
+          label="覆写订阅自带分组"
         />
         <TextField
           size="small"

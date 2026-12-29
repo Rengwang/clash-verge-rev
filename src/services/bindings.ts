@@ -211,11 +211,13 @@ export const commands = {
     profileUid: string,
     nodes: VettedNode_Deserialize[],
     relayPools: RelayPool[],
+    stripSubscriptionGroups: boolean,
   ) =>
     __TAURI_INVOKE<GroupSummary[]>('apply_node_groups', {
       profileUid,
       nodes,
       relayPools,
+      stripSubscriptionGroups,
     }),
 }
 

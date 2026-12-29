@@ -394,16 +394,95 @@ pub(crate) fn overlay_nodecheck_groups_with_manifest(
         }
     }
 
+    let has_nodecheck_saved = saved
+        .iter()
+        .any(|group| group_name(group).is_some_and(is_saved_group));
+    let should_strip = has_nodecheck_saved && manifest.strip_subscription_groups;
+    let mut kept_custom_names: HashSet<&str> = saved
+        .iter()
+        .filter_map(group_name)
+        .filter(|name| !is_saved_group(name) && !relay::is_relay_group(name))
+        .collect();
+    kept_custom_names.insert("Linux.do");
+
     let original = config.remove("proxy-groups");
     if let Some(Value::Sequence(original)) = original {
         groups.extend(original.into_iter().filter(|group| {
-            !group_name(group).is_some_and(|name| is_saved_group(name) || relay::is_relay_group(name))
+            let Some(name) = group_name(group) else {
+                return false;
+            };
+            if is_saved_group(name) || relay::is_relay_group(name) {
+                return false;
+            }
+            if should_strip {
+                kept_custom_names.contains(name)
+            } else {
+                true
+            }
         }));
     }
     groups.extend(relay_groups);
     config.insert(key("proxy-groups"), Value::Sequence(groups));
     google::apply_rules(config, google_name);
+    if should_strip {
+        let mut valid_targets: HashSet<String> = config
+            .get("proxy-groups")
+            .and_then(Value::as_sequence)
+            .into_iter()
+            .flatten()
+            .filter_map(group_name)
+            .map(str::to_owned)
+            .collect();
+        valid_targets.extend(scan::direct_names(config).map(str::to_owned));
+        rewrite_dangling_rule_targets(config, &valid_targets, GROUP_PURE);
+    }
     REGION_GROUPS.map(|region| aliases[region].clone()).into()
+}
+
+fn is_builtin_policy(target: &str) -> bool {
+    matches!(
+        target.to_ascii_uppercase().as_str(),
+        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "PASS-RULE" | "COMPATIBLE"
+    )
+}
+
+fn rewrite_dangling_rule_targets(config: &mut Mapping, valid_targets: &HashSet<String>, fallback: &str) {
+    let Some(Value::Sequence(rules)) = config.get_mut("rules") else {
+        return;
+    };
+    for rule in rules.iter_mut() {
+        let Some(text) = rule.as_str() else {
+            continue;
+        };
+        if text.len() >= 9 && text[..9].eq_ignore_ascii_case("SUB-RULE,") {
+            continue;
+        }
+        let mut prefix = text;
+        let mut options: Vec<&str> = Vec::new();
+        while let Some((head, tail)) = prefix.rsplit_once(',') {
+            let trimmed = tail.trim();
+            if trimmed.eq_ignore_ascii_case("no-resolve") || trimmed.eq_ignore_ascii_case("src") {
+                options.push(trimmed);
+                prefix = head;
+            } else {
+                break;
+            }
+        }
+        let Some((matcher, raw_target)) = prefix.rsplit_once(',') else {
+            continue;
+        };
+        let target = raw_target.trim();
+        if is_builtin_policy(target) || valid_targets.contains(target) {
+            continue;
+        }
+        options.reverse();
+        let rewritten = if options.is_empty() {
+            format!("{matcher},{fallback}")
+        } else {
+            format!("{matcher},{fallback},{}", options.join(","))
+        };
+        *rule = key(&rewritten);
+    }
 }
 
 pub(crate) fn allow_empty_nodecheck_groups(config: &mut Mapping, regions: &[String]) {
@@ -431,6 +510,7 @@ pub async fn apply_groups(
     profile_uid: String,
     entries: Vec<VettedNode>,
     relay_pools: Vec<RelayPool>,
+    strip_subscription_groups: bool,
 ) -> Result<Vec<GroupSummary>> {
     let _profile_write = PROFILE_WRITE_LOCK.lock().await;
     if scan_snapshot().running {
@@ -473,7 +553,11 @@ pub async fn apply_groups(
     for clone in &clones {
         available.insert(clone.name.clone(), None);
     }
-    let manifest = ProfileRelayManifest { pools, clones };
+    let manifest = ProfileRelayManifest {
+        pools,
+        clones,
+        strip_subscription_groups,
+    };
 
     let (groups, summaries) = plan_groups(&entries, &available);
     let existing = crate::cmd::read_profile_file(groups_uid.clone())
@@ -548,7 +632,10 @@ proxy-groups:
             .map(|name| (name.to_owned(), None))
             .collect();
         let (groups, _) = plan_groups(&entries, &available);
-        let extension = update_extension("prepend: []", groups)?;
+        let extension = update_extension(
+            "prepend: [{name: 台湾（体检） 2, type: select, proxies: [台湾]}]",
+            groups,
+        )?;
         let saved = extension["prepend"]
             .as_sequence()
             .ok_or_else(|| anyhow!("missing prepend"))?;
@@ -579,6 +666,109 @@ proxy-groups:
         assert_eq!(rendered[6]["filter"], key("(?!)"));
         assert_eq!(group_name(&rendered[11]), Some("台湾（体检） 2"));
         assert_eq!(rendered[11]["proxies"][0], key("台湾"));
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_strips_subscription_groups_and_rewrites_dangling_rules() -> Result<()> {
+        let mut config: Mapping = serde_yaml_ng::from_str(
+            r#"
+proxies:
+  - {name: US A, type: ss}
+  - {name: TW A, type: ss}
+proxy-groups:
+  - {name: NCloud, type: select, proxies: [US A]}
+  - {name: Netflix, type: select, proxies: [NCloud]}
+  - {name: TikTok, type: select, proxies: [NCloud]}
+  - {name: Microsoft, type: select, proxies: [NCloud]}
+  - {name: Telegram, type: select, proxies: [NCloud]}
+  - {name: Linux.do, type: select, proxies: [TW A]}
+  - {name: custom, type: select, proxies: [US A]}
+rules:
+  - "DOMAIN-SUFFIX,claude.ai,Claude Code"
+  - "DOMAIN-SUFFIX,tiktok.com,TikTok"
+  - "IP-CIDR,1.2.3.4/32,Netflix,no-resolve"
+  - "DOMAIN-SUFFIX,linux.do,Linux.do"
+  - "RULE-SET,ChinaMax,DIRECT"
+  - "DOMAIN,blocked.example,REJECT"
+  - "MATCH,NCloud"
+"#,
+        )?;
+        let entries = [
+            VettedNode {
+                node: "US A".into(),
+                country: Some("US".into()),
+                relay: None,
+            },
+            VettedNode {
+                node: "TW A".into(),
+                country: Some("TW".into()),
+                relay: None,
+            },
+        ];
+        let available = scan::direct_names(&config)
+            .map(|name| (name.to_owned(), None))
+            .collect();
+        let (planned, _) = plan_groups(&entries, &available);
+        let extension = update_extension("prepend: [{name: custom}]", planned)?;
+        let saved = extension["prepend"]
+            .as_sequence()
+            .ok_or_else(|| anyhow!("missing prepend"))?;
+
+        let mut kept_config = config.clone();
+        overlay_nodecheck_groups_with_manifest(&mut config, saved, &ProfileRelayManifest::default());
+        let names: Vec<&str> = config["proxy-groups"]
+            .as_sequence()
+            .ok_or_else(|| anyhow!("missing groups"))?
+            .iter()
+            .filter_map(group_name)
+            .collect();
+        for removed in ["NCloud", "Netflix", "TikTok", "Microsoft", "Telegram"] {
+            assert!(!names.contains(&removed), "{removed} should be stripped");
+        }
+        assert!(names.contains(&"Linux.do"));
+        assert!(names.contains(&"custom"));
+        assert_eq!(names.len(), 13);
+
+        let rules: Vec<&str> = config["rules"]
+            .as_sequence()
+            .ok_or_else(|| anyhow!("missing rules"))?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(rules.contains(&"DOMAIN-SUFFIX,claude.ai,Claude Code"));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,tiktok.com,🌟 纯净节点"));
+        assert!(rules.contains(&"IP-CIDR,1.2.3.4/32,🌟 纯净节点,no-resolve"));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,linux.do,Linux.do"));
+        assert!(rules.contains(&"RULE-SET,ChinaMax,DIRECT"));
+        assert!(rules.contains(&"DOMAIN,blocked.example,REJECT"));
+        assert!(rules.contains(&"MATCH,🌟 纯净节点"));
+
+        overlay_nodecheck_groups_with_manifest(
+            &mut kept_config,
+            saved,
+            &ProfileRelayManifest {
+                strip_subscription_groups: false,
+                ..ProfileRelayManifest::default()
+            },
+        );
+        let kept_names: Vec<&str> = kept_config["proxy-groups"]
+            .as_sequence()
+            .ok_or_else(|| anyhow!("missing groups"))?
+            .iter()
+            .filter_map(group_name)
+            .collect();
+        for preserved in ["NCloud", "Netflix", "TikTok", "Microsoft", "Telegram", "Linux.do", "custom"] {
+            assert!(kept_names.contains(&preserved), "{preserved} should be kept when disabled");
+        }
+        let kept_rules: Vec<&str> = kept_config["rules"]
+            .as_sequence()
+            .ok_or_else(|| anyhow!("missing rules"))?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(kept_rules.contains(&"DOMAIN-SUFFIX,tiktok.com,TikTok"));
+        assert!(kept_rules.contains(&"MATCH,NCloud"));
         Ok(())
     }
 
@@ -702,6 +892,7 @@ proxy-groups:
     #[test]
     fn relay_clones_flow_through_plan_overlay_and_cleanup() -> Result<()> {
         let manifest = ProfileRelayManifest {
+            strip_subscription_groups: true,
             pools: vec![RelayPool {
                 group: "🔁 中转-亚太".into(),
                 relays: vec!["日本 A".into(), "香港 A".into()],

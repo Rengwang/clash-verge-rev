@@ -558,6 +558,12 @@ export async function applyNodeGroups(
   profileUid: string,
   nodes: VettedNode[],
   relayPools: RelayPool[],
+  stripSubscriptionGroups: boolean,
 ): Promise<GroupSummary[]> {
-  return commands.applyNodeGroups(profileUid, nodes, relayPools)
+  return commands.applyNodeGroups(
+    profileUid,
+    nodes,
+    relayPools,
+    stripSubscriptionGroups,
+  )
 }

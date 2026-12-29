@@ -32,8 +32,9 @@ pub async fn apply_node_groups(
     profile_uid: std::string::String,
     nodes: Vec<feat::VettedNode>,
     relay_pools: Vec<feat::RelayPool>,
+    strip_subscription_groups: bool,
 ) -> CmdResult<Vec<feat::GroupSummary>> {
-    feat::apply_groups(profile_uid, nodes, relay_pools)
+    feat::apply_groups(profile_uid, nodes, relay_pools, strip_subscription_groups)
         .await
         .stringify_err()
 }
