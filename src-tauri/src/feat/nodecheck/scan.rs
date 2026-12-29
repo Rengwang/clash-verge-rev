@@ -25,9 +25,9 @@ const CONCURRENCY: usize = 4;
 const RELAY_CONCURRENCY: usize = 2;
 const PHASE1_PACING: Duration = Duration::from_millis(80);
 const RELAY_PACING: Duration = Duration::from_millis(250);
-const MAX_RELAY_ATTEMPTS: usize = 3;
-const RELAY_BREAKER_DISTINCT_SERVERS: usize = 4;
-const RELAY_BREAKER_TOTAL_FAILURES: usize = 5;
+const MAX_EFFECTIVE_RELAY_TIERS: usize = 2;
+const RELAY_BREAKER_DISTINCT_SERVERS: usize = 3;
+const RELAY_BREAKER_TOTAL_FAILURES: usize = 4;
 const MIN_BODY_SAMPLE_BYTES: usize = 8192;
 const START_TIMEOUT: Duration = Duration::from_secs(35);
 
@@ -483,6 +483,20 @@ impl RelayBreaker {
     }
 }
 
+fn prune_tripped_relays(pools: &mut [RelayPool], tripped: &HashSet<String>) {
+    for pool in pools {
+        let filtered: Vec<String> = pool
+            .relays
+            .iter()
+            .filter(|name| !tripped.contains(name.as_str()))
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            pool.relays = filtered;
+        }
+    }
+}
+
 fn relay_latency_ms(probe: &NodeProbe) -> u64 {
     let headers: Vec<u64> = [probe.google.as_ref(), probe.github.as_ref()]
         .into_iter()
@@ -790,9 +804,11 @@ async fn run_scan(
     let relay_timeout = relay_probe_timeout(timeout);
     let relay_speed_limit = speed_limit.map(|limit| limit.min(1024 * 1024));
     let mut remaining_targets = rescue_targets;
+    let mut globally_tripped: HashSet<String> = HashSet::new();
+    let mut effective_tiers: usize = 0;
 
-    for tier in 0..MAX_RELAY_ATTEMPTS {
-        if remaining_targets.is_empty() {
+    for tier in 0..relay::MAX_POOL_RELAYS {
+        if remaining_targets.is_empty() || effective_tiers >= MAX_EFFECTIVE_RELAY_TIERS {
             break;
         }
 
@@ -965,10 +981,15 @@ async fn run_scan(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .tripped_names();
+        let all_tripped = !tier_relay_names.is_empty() && tier_relay_names.iter().all(|name| tripped.contains(name));
+        globally_tripped.extend(tripped.iter().cloned());
+        if !all_tripped || rescued_count > 0 {
+            effective_tiers += 1;
+        }
         logging!(
             info,
             Type::Network,
-            "nodecheck relay tier {}: attempted={}, skipped={}, rescued={}, timeout={}, network_or_tls={}, blocked_or_other={}, timeout_ms={}, tripped={:?}",
+            "nodecheck relay tier {}: attempted={}, skipped={}, rescued={}, timeout={}, network_or_tls={}, blocked_or_other={}, timeout_ms={}, effective_tiers={}, tripped={:?}",
             tier,
             tier_probes.len(),
             skipped_count,
@@ -977,10 +998,64 @@ async fn run_scan(
             net_err_count,
             blocked_count,
             relay_timeout.as_millis(),
+            effective_tiers,
             tripped
         );
 
         remaining_targets = next_remaining;
+    }
+
+    if !globally_tripped.is_empty() {
+        prune_tripped_relays(&mut lock_scan().relay_pools, &globally_tripped);
+
+        let mut recheck_proxies = Vec::new();
+        let mut recheck_targets = BTreeMap::new();
+        let mut tripped_list: Vec<&String> = globally_tripped.iter().collect();
+        tripped_list.sort();
+        for name in tripped_list {
+            if let Some(proxy_map) = direct_proxy_maps.get(name) {
+                recheck_proxies.push(Value::Mapping(proxy_map.clone()));
+                recheck_targets.insert(name.clone(), None);
+            }
+        }
+        if !recheck_targets.is_empty() {
+            phase2_runtime.insert(key("proxies"), Value::Sequence(recheck_proxies));
+            match run_mihomo_probe_pass(
+                phase2_runtime,
+                recheck_targets,
+                timeout,
+                with_exit_ip,
+                None,
+                1,
+                PHASE1_PACING,
+                false,
+                false,
+                |_| false,
+                |_| {},
+            )
+            .await
+            {
+                Ok(recheck_probes) => {
+                    for probe in recheck_probes {
+                        if !probe.candidate {
+                            logging!(
+                                warn,
+                                Type::Network,
+                                "nodecheck post-relay recheck: tripped relay '{}' is now unreachable, demoting from candidates",
+                                probe.node
+                            );
+                            let mut state = lock_scan();
+                            if let Some(existing) = state.probes.iter_mut().find(|item| item.node == probe.node) {
+                                *existing = probe;
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    logging!(warn, Type::Network, "nodecheck post-relay recheck failed: {error:#}");
+                }
+            }
+        }
     }
 
     Ok(())
@@ -1193,10 +1268,9 @@ proxy-groups:
 
         let mut breaker = RelayBreaker::default();
         breaker.record("bad-relay", "s1.example.com", &make_probe(ProbeStatus::Timeout));
-        breaker.record("bad-relay", "s2.example.com", &make_probe(ProbeStatus::Timeout));
-        breaker.record("bad-relay", "s3.example.com", &make_probe(ProbeStatus::NetworkError));
+        breaker.record("bad-relay", "s2.example.com", &make_probe(ProbeStatus::NetworkError));
         assert!(!breaker.is_tripped("bad-relay"));
-        breaker.record("bad-relay", "s4.example.com", &make_probe(ProbeStatus::Timeout));
+        breaker.record("bad-relay", "s3.example.com", &make_probe(ProbeStatus::Timeout));
         assert!(breaker.is_tripped("bad-relay"));
 
         let mut healthy_breaker = RelayBreaker::default();
@@ -1205,5 +1279,23 @@ proxy-groups:
             healthy_breaker.record("good-relay", srv, &make_probe(ProbeStatus::Timeout));
         }
         assert!(!healthy_breaker.is_tripped("good-relay"));
+    }
+
+    #[test]
+    fn prune_tripped_relays_removes_broken_hubs_but_preserves_non_empty_fallback() {
+        let mut pools = vec![
+            RelayPool {
+                group: "🔁 中转-亚太".into(),
+                relays: vec!["bad-1".into(), "good-1".into(), "bad-2".into(), "good-2".into()],
+            },
+            RelayPool {
+                group: "🔁 中转-欧洲".into(),
+                relays: vec!["bad-1".into(), "bad-2".into()],
+            },
+        ];
+        let tripped = HashSet::from(["bad-1".to_owned(), "bad-2".to_owned()]);
+        prune_tripped_relays(&mut pools, &tripped);
+        assert_eq!(pools[0].relays, vec!["good-1", "good-2"]);
+        assert_eq!(pools[1].relays, vec!["bad-1", "bad-2"]);
     }
 }
