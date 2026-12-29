@@ -1,0 +1,72 @@
+name: Build Windows (Fork)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Rust target triple'
+        required: true
+        default: 'x86_64-pc-windows-msvc'
+        type: choice
+        options:
+          - x86_64-pc-windows-msvc
+          - aarch64-pc-windows-msvc
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.101.0'
+          targets: ${{ inputs.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: 'v1-win-fork'
+          shared-key: 'rust-win-fork-${{ inputs.target }}'
+          workspaces: |
+            . -> target
+          cache-all-crates: true
+          cache-workspace-crates: true
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          run_install: false
+
+      - name: Install Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26.15.1'
+          cache: 'pnpm'
+
+      - name: Install dependencies and prebuild
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run prebuild ${{ inputs.target }}
+
+      - name: Build Windows installers
+        env:
+          NODE_OPTIONS: '--max-old_space_size=4096'
+        run: pnpm tauri build --target ${{ inputs.target }} --config src-tauri/tauri.local.conf.json
+
+      - name: Upload Windows installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: clash-verge-windows-${{ inputs.target }}
+          path: |
+            target/${{ inputs.target }}/release/bundle/nsis/*.exe
+            target/${{ inputs.target }}/release/bundle/msi/*.msi
+          if-no-files-found: error
+          retention-days: 30

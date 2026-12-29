@@ -27,6 +27,7 @@ Google 引用美国、台湾、新加坡、日本、香港及多国；Claude 仅
 | `src/pages/nodecheck-sort.test.ts` | 排序重置逻辑单元测试 |
 | `src-tauri/tauri.local.conf.json` | 构建期覆盖：关闭 updater 产物、把更新地址指向本 fork |
 | `scripts/local/build.sh` | 带覆盖配置的本地构建脚本 |
+| `.github/workflows/build-windows-local.yml` | 手动触发的云端 Windows 安装包构建工作流 |
 | `LOCAL_CHANGES.md` | 本文件 |
 
 ## 修改的上游文件（冲突面，每处 1–4 行）
