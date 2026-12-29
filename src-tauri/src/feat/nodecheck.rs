@@ -406,6 +406,15 @@ pub(crate) fn overlay_nodecheck_groups_with_manifest(
     kept_custom_names.insert("Linux.do");
 
     let original = config.remove("proxy-groups");
+    let removed_group_fallbacks = if should_strip {
+        original
+            .as_ref()
+            .and_then(Value::as_sequence)
+            .map(|items| resolve_removed_group_fallbacks(items))
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
     if let Some(Value::Sequence(original)) = original {
         groups.extend(original.into_iter().filter(|group| {
             let Some(name) = group_name(group) else {
@@ -434,19 +443,64 @@ pub(crate) fn overlay_nodecheck_groups_with_manifest(
             .map(str::to_owned)
             .collect();
         valid_targets.extend(scan::direct_names(config).map(str::to_owned));
-        rewrite_dangling_rule_targets(config, &valid_targets, GROUP_PURE);
+        rewrite_dangling_rule_targets(config, &valid_targets, &removed_group_fallbacks, GROUP_PURE);
     }
     REGION_GROUPS.map(|region| aliases[region].clone()).into()
 }
 
-fn is_builtin_policy(target: &str) -> bool {
-    matches!(
-        target.to_ascii_uppercase().as_str(),
-        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "PASS-RULE" | "COMPATIBLE"
-    )
+fn canonical_builtin_policy(target: &str) -> Option<&'static str> {
+    match target.to_ascii_uppercase().as_str() {
+        "DIRECT" => Some("DIRECT"),
+        "REJECT" => Some("REJECT"),
+        "REJECT-DROP" => Some("REJECT-DROP"),
+        "PASS" => Some("PASS"),
+        "PASS-RULE" => Some("PASS-RULE"),
+        "COMPATIBLE" => Some("COMPATIBLE"),
+        _ => None,
+    }
 }
 
-fn rewrite_dangling_rule_targets(config: &mut Mapping, valid_targets: &HashSet<String>, fallback: &str) {
+fn is_builtin_policy(target: &str) -> bool {
+    canonical_builtin_policy(target).is_some()
+}
+
+fn resolve_removed_group_fallbacks(original: &[Value]) -> HashMap<String, String> {
+    let first_member: HashMap<&str, &str> = original
+        .iter()
+        .filter_map(|group| {
+            let name = group_name(group)?;
+            let first = group.get("proxies")?.as_sequence()?.first()?.as_str()?;
+            Some((name, first))
+        })
+        .collect();
+
+    let mut fallbacks = HashMap::new();
+    for &name in first_member.keys() {
+        let mut current = name;
+        let mut seen = HashSet::new();
+        for _ in 0..8 {
+            if !seen.insert(current) {
+                break;
+            }
+            let Some(&next) = first_member.get(current) else {
+                break;
+            };
+            if let Some(policy) = canonical_builtin_policy(next) {
+                fallbacks.insert(name.to_owned(), policy.to_owned());
+                break;
+            }
+            current = next;
+        }
+    }
+    fallbacks
+}
+
+fn rewrite_dangling_rule_targets(
+    config: &mut Mapping,
+    valid_targets: &HashSet<String>,
+    removed_fallbacks: &HashMap<String, String>,
+    fallback: &str,
+) {
     let Some(Value::Sequence(rules)) = config.get_mut("rules") else {
         return;
     };
@@ -478,11 +532,12 @@ fn rewrite_dangling_rule_targets(config: &mut Mapping, valid_targets: &HashSet<S
         if is_builtin_policy(target) || valid_targets.contains(target) {
             continue;
         }
+        let replacement = removed_fallbacks.get(target).map(String::as_str).unwrap_or(fallback);
         options.reverse();
         let rewritten = if options.is_empty() {
-            format!("{matcher},{fallback}")
+            format!("{matcher},{replacement}")
         } else {
-            format!("{matcher},{fallback},{}", options.join(","))
+            format!("{matcher},{replacement},{}", options.join(","))
         };
         *rule = key(&rewritten);
     }
@@ -685,11 +740,17 @@ proxy-groups:
   - {name: TikTok, type: select, proxies: [NCloud]}
   - {name: Microsoft, type: select, proxies: [NCloud]}
   - {name: Telegram, type: select, proxies: [NCloud]}
+  - {name: BiliBili, type: select, proxies: [DIRECT, NCloud]}
+  - {name: AdBlock, type: select, proxies: [REJECT, DIRECT]}
+  - {name: Domestic, type: select, proxies: [BiliBili]}
   - {name: Linux.do, type: select, proxies: [TW A]}
   - {name: custom, type: select, proxies: [US A]}
 rules:
   - "DOMAIN-SUFFIX,claude.ai,Claude Code"
   - "DOMAIN-SUFFIX,tiktok.com,TikTok"
+  - "RULE-SET,BiliBili,BiliBili"
+  - "RULE-SET,AdBlock,AdBlock"
+  - "RULE-SET,Domestic,Domestic"
   - "IP-CIDR,1.2.3.4/32,Netflix,no-resolve"
   - "DOMAIN-SUFFIX,linux.do,Linux.do"
   - "RULE-SET,ChinaMax,DIRECT"
@@ -726,7 +787,7 @@ rules:
             .iter()
             .filter_map(group_name)
             .collect();
-        for removed in ["NCloud", "Netflix", "TikTok", "Microsoft", "Telegram"] {
+        for removed in ["NCloud", "Netflix", "TikTok", "Microsoft", "Telegram", "BiliBili", "AdBlock", "Domestic"] {
             assert!(!names.contains(&removed), "{removed} should be stripped");
         }
         assert!(names.contains(&"Linux.do"));
@@ -741,6 +802,9 @@ rules:
             .collect();
         assert!(rules.contains(&"DOMAIN-SUFFIX,claude.ai,Claude Code"));
         assert!(rules.contains(&"DOMAIN-SUFFIX,tiktok.com,🌟 纯净节点"));
+        assert!(rules.contains(&"RULE-SET,BiliBili,DIRECT"));
+        assert!(rules.contains(&"RULE-SET,AdBlock,REJECT"));
+        assert!(rules.contains(&"RULE-SET,Domestic,DIRECT"));
         assert!(rules.contains(&"IP-CIDR,1.2.3.4/32,🌟 纯净节点,no-resolve"));
         assert!(rules.contains(&"DOMAIN-SUFFIX,linux.do,Linux.do"));
         assert!(rules.contains(&"RULE-SET,ChinaMax,DIRECT"));
@@ -790,7 +854,7 @@ rules:
         .unwrap();
         let valid_targets = HashSet::from([GROUP_PURE.to_owned()]);
 
-        rewrite_dangling_rule_targets(&mut config, &valid_targets, GROUP_PURE);
+        rewrite_dangling_rule_targets(&mut config, &valid_targets, &HashMap::new(), GROUP_PURE);
 
         let rules: Vec<&str> = config["rules"]
             .as_sequence()
