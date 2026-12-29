@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use clash_verge_logging::{Type, logging};
 use clash_verge_nodecheck::{NodeProbe, Outcome, ProbeStatus, RelayMeta};
 use md5::{Digest as _, Md5};
 use serde::Serialize;
@@ -20,8 +21,14 @@ use crate::config::{Config, profiles::PROFILE_WRITE_LOCK};
 use crate::core::handle::Handle;
 use crate::utils::dirs;
 
-const CONCURRENCY: usize = 6;
+const CONCURRENCY: usize = 4;
 const RELAY_CONCURRENCY: usize = 2;
+const PHASE1_PACING: Duration = Duration::from_millis(80);
+const RELAY_PACING: Duration = Duration::from_millis(250);
+const MAX_RELAY_ATTEMPTS: usize = 3;
+const RELAY_BREAKER_DISTINCT_SERVERS: usize = 4;
+const RELAY_BREAKER_TOTAL_FAILURES: usize = 5;
+const MIN_BODY_SAMPLE_BYTES: usize = 8192;
 const START_TIMEOUT: Duration = Duration::from_secs(35);
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, specta::Type)]
@@ -410,7 +417,70 @@ fn is_relay_transport_healthy(outcome: Option<&Outcome>) -> bool {
 
 fn is_relay_eligible(probe: &NodeProbe) -> bool {
     probe.candidate
-        || (is_relay_transport_healthy(probe.google.as_ref()) && is_relay_transport_healthy(probe.github.as_ref()))
+        || (probe
+            .github
+            .as_ref()
+            .is_some_and(|o| o.status == ProbeStatus::GithubOk)
+            && is_relay_transport_healthy(probe.google.as_ref()))
+}
+
+fn relay_probe_timeout(direct_timeout: Duration) -> Duration {
+    direct_timeout
+        .saturating_mul(2)
+        .clamp(Duration::from_secs(10), Duration::from_secs(20))
+}
+
+#[derive(Default)]
+struct RelayBreakerState {
+    any_reachable: bool,
+    failed_servers: HashSet<String>,
+    total_failures: usize,
+    tripped: bool,
+}
+
+#[derive(Default)]
+struct RelayBreaker {
+    relays: HashMap<String, RelayBreakerState>,
+}
+
+impl RelayBreaker {
+    fn record(&mut self, relay: &str, target_server: &str, probe: &NodeProbe) {
+        let entry = self.relays.entry(relay.to_owned()).or_default();
+        if probe.candidate
+            || is_relay_transport_healthy(probe.google.as_ref())
+            || is_relay_transport_healthy(probe.github.as_ref())
+        {
+            entry.any_reachable = true;
+            return;
+        }
+        if is_transport_failure(probe.google.as_ref()) || is_transport_failure(probe.github.as_ref()) {
+            entry.total_failures += 1;
+            let server_key = target_server.trim().to_ascii_lowercase();
+            if !server_key.is_empty() {
+                entry.failed_servers.insert(server_key);
+            }
+            if !entry.any_reachable
+                && (entry.failed_servers.len() >= RELAY_BREAKER_DISTINCT_SERVERS
+                    || entry.total_failures >= RELAY_BREAKER_TOTAL_FAILURES)
+            {
+                entry.tripped = true;
+            }
+        }
+    }
+
+    fn is_tripped(&self, relay: &str) -> bool {
+        self.relays.get(relay).is_some_and(|entry| entry.tripped)
+    }
+
+    fn tripped_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .relays
+            .iter()
+            .filter_map(|(name, state)| state.tripped.then_some(name.clone()))
+            .collect();
+        names.sort();
+        names
+    }
 }
 
 fn relay_latency_ms(probe: &NodeProbe) -> u64 {
@@ -430,6 +500,7 @@ fn relay_latency_ms(probe: &NodeProbe) -> u64 {
     let body_samples: Vec<u64> = [probe.google.as_ref(), probe.github.as_ref()]
         .into_iter()
         .flatten()
+        .filter(|o| o.sample_bytes >= MIN_BODY_SAMPLE_BYTES)
         .filter_map(|o| o.header_ms.map(|h| o.total_ms.saturating_sub(h)))
         .collect();
     let body_penalty = if body_samples.is_empty() {
@@ -444,18 +515,23 @@ fn is_unstable_server(failed: usize, total: usize) -> bool {
     failed >= 2 && failed * 2 >= total
 }
 
-async fn run_mihomo_probe_pass<F>(
+#[allow(clippy::too_many_arguments)]
+async fn run_mihomo_probe_pass<F, S>(
     runtime: Mapping,
     targets: BTreeMap<String, Option<String>>,
     timeout: Duration,
     with_exit_ip: bool,
     speed_limit: Option<u64>,
     concurrency: usize,
+    pacing: Duration,
     should_stage_providers: bool,
+    allow_partial: bool,
+    should_skip: S,
     on_done: F,
 ) -> Result<Vec<NodeProbe>>
 where
     F: Fn(&NodeProbe) + Send + Sync + 'static,
+    S: Fn(&str) -> bool + Send + Sync + 'static,
 {
     let ports = reserve_ports(targets.len())?;
     let scratch = tempfile::Builder::new().prefix("clash-nodecheck-").tempdir()?;
@@ -507,10 +583,19 @@ where
         let endpoints = targets.into_keys().zip(ports).collect();
         let probes = tokio::select! {
             status = core.wait() => return Err(core_stopped(status)),
-            probes = clash_verge_nodecheck::check_nodes(endpoints, concurrency, timeout, with_exit_ip, speed_limit, on_done) => probes,
+            probes = clash_verge_nodecheck::check_nodes_controlled(
+                endpoints,
+                concurrency,
+                pacing,
+                timeout,
+                with_exit_ip,
+                speed_limit,
+                should_skip,
+                on_done,
+            ) => probes,
             () = shutdown_requested() => bail!("应用即将退出"),
         };
-        if probes.len() != count {
+        if !allow_partial && probes.len() != count {
             bail!("部分节点检测未完成");
         }
         Ok(probes)
@@ -537,7 +622,10 @@ async fn run_scan(
         with_exit_ip,
         speed_limit,
         CONCURRENCY,
+        PHASE1_PACING,
         true,
+        false,
+        |_| false,
         |probe| {
             lock_scan().probes.push(probe.clone());
         },
@@ -651,40 +739,11 @@ async fn run_scan(
     }
 
     let mut zone_pools: HashMap<RelayZone, Vec<String>> = HashMap::new();
-    let mut rescue_meta: HashMap<String, (String, String, String, RelayZone)> = HashMap::new();
-    let mut primary_relay_names = HashSet::new();
-    let mut phase2_proxies = Vec::new();
-    let mut phase2_targets = BTreeMap::new();
-
-    for target in rescue_targets {
-        let zone = relay::target_zone_for_node(&target, None);
-        let pool_relays = zone_pools
+    for target in &rescue_targets {
+        let zone = relay::target_zone_for_node(target, None);
+        zone_pools
             .entry(zone)
             .or_insert_with(|| relay::select_relays_for_zone(&healthy_relays, zone, relay::MAX_POOL_RELAYS));
-        let Some(primary_relay) = pool_relays.first().cloned() else {
-            continue;
-        };
-        let Some(source_map) = direct_proxy_maps.get(&target) else {
-            continue;
-        };
-
-        if primary_relay_names.insert(primary_relay.clone())
-            && let Some(relay_map) = direct_proxy_maps.get(&primary_relay)
-        {
-            phase2_proxies.push(Value::Mapping(relay_map.clone()));
-        }
-
-        let clone_name = format!("{target}{}", relay::RELAY_SUFFIX);
-        let mut cloned_map = source_map.clone();
-        cloned_map.insert(key("name"), key(&clone_name));
-        cloned_map.insert(key("dialer-proxy"), key(&primary_relay));
-        phase2_proxies.push(Value::Mapping(cloned_map));
-        phase2_targets.insert(clone_name.clone(), None);
-        rescue_meta.insert(clone_name, (target, primary_relay, zone.group_name().to_owned(), zone));
-    }
-
-    if phase2_targets.is_empty() {
-        return Ok(());
     }
 
     let relay_pools: Vec<RelayPool> = [
@@ -702,6 +761,10 @@ async fn run_scan(
         })
     })
     .collect();
+
+    if relay_pools.is_empty() {
+        return Ok(());
+    }
 
     {
         let mut state = lock_scan();
@@ -722,141 +785,202 @@ async fn run_scan(
             phase2_runtime.insert(key(field), value.clone());
         }
     }
-    phase2_runtime.insert(key("proxies"), Value::Sequence(phase2_proxies));
     phase2_runtime.insert(key("proxy-groups"), Value::Sequence(Vec::new()));
 
+    let relay_timeout = relay_probe_timeout(timeout);
     let relay_speed_limit = speed_limit.map(|limit| limit.min(1024 * 1024));
-    let meta_phase2a = rescue_meta.clone();
-    let phase2a_probes = run_mihomo_probe_pass(
-        phase2_runtime.clone(),
-        phase2_targets,
-        timeout,
-        with_exit_ip,
-        relay_speed_limit,
-        RELAY_CONCURRENCY,
-        false,
-        move |probe| {
-            if !probe.candidate {
-                return;
-            }
-            let mut rescued = probe.clone();
-            rescued.relay = meta_phase2a
-                .get(&rescued.node)
-                .map(|(original_node, via, group, _)| RelayMeta {
-                    original_node: original_node.clone(),
-                    via: via.clone(),
-                    group: group.clone(),
-                });
-            let mut state = lock_scan();
-            if !state.nodes.contains(&rescued.node) {
-                state.nodes.push(rescued.node.clone());
-            }
-            if let Some(existing) = state.probes.iter_mut().find(|item| item.node == rescued.node) {
-                *existing = rescued;
-            } else {
-                state.probes.push(rescued);
-            }
-        },
-    )
-    .await?;
+    let mut remaining_targets = rescue_targets;
 
-    // Phase 2b: retry transport-failed targets through the zone's backup relay (pool[1])
-    // using a separate `-备` fallback pool that excludes the incompatible primary relay.
-    let mut backup_relay_names = HashSet::new();
-    let mut phase2b_proxies = Vec::new();
-    let mut phase2b_targets = BTreeMap::new();
-    let mut backup_meta: HashMap<String, (String, String, String)> = HashMap::new();
-    let mut used_backup_zones = HashSet::new();
-
-    for probe in phase2a_probes {
-        if probe.candidate
-            || (!is_transport_failure(probe.google.as_ref()) && !is_transport_failure(probe.github.as_ref()))
-        {
-            continue;
-        }
-        let Some((original_node, _, _, zone)) = rescue_meta.get(&probe.node) else {
-            continue;
-        };
-        let Some(pool_relays) = zone_pools.get(zone) else {
-            continue;
-        };
-        let Some(backup_relay) = pool_relays.get(1).cloned() else {
-            continue;
-        };
-        let Some(source_map) = direct_proxy_maps.get(original_node) else {
-            continue;
-        };
-
-        if backup_relay_names.insert(backup_relay.clone())
-            && let Some(relay_map) = direct_proxy_maps.get(&backup_relay)
-        {
-            phase2b_proxies.push(Value::Mapping(relay_map.clone()));
+    for tier in 0..MAX_RELAY_ATTEMPTS {
+        if remaining_targets.is_empty() {
+            break;
         }
 
-        let backup_group = zone.backup_group_name();
-        let mut cloned_map = source_map.clone();
-        cloned_map.insert(key("name"), key(&probe.node));
-        cloned_map.insert(key("dialer-proxy"), key(&backup_relay));
-        phase2b_proxies.push(Value::Mapping(cloned_map));
-        phase2b_targets.insert(probe.node.clone(), None);
-        backup_meta.insert(probe.node, (original_node.clone(), backup_relay, backup_group));
-        used_backup_zones.insert(*zone);
-    }
+        let mut tier_relay_names = HashSet::new();
+        let mut tier_proxies = Vec::new();
+        let mut tier_targets = BTreeMap::new();
+        let mut tier_meta: HashMap<String, (String, String, String, String, RelayZone)> = HashMap::new();
+        let mut used_zones = HashSet::new();
 
-    if !phase2b_targets.is_empty() {
-        let backup_pools: Vec<RelayPool> = [
-            RelayZone::EastAsia,
-            RelayZone::Europe,
-            RelayZone::NorthAmerica,
-            RelayZone::Global,
-        ]
-        .into_iter()
-        .filter(|zone| used_backup_zones.contains(zone))
-        .filter_map(|zone| {
-            let relays = zone_pools.get(&zone)?;
-            (relays.len() >= 2).then(|| RelayPool {
-                group: zone.backup_group_name(),
-                relays: relays[1..].to_vec(),
+        for target in &remaining_targets {
+            let zone = relay::target_zone_for_node(target, None);
+            let Some(pool_relays) = zone_pools.get(&zone) else {
+                continue;
+            };
+            let Some(relay_name) = pool_relays.get(tier).cloned() else {
+                continue;
+            };
+            let Some(source_map) = direct_proxy_maps.get(target) else {
+                continue;
+            };
+            let Some(relay_map) = direct_proxy_maps.get(&relay_name) else {
+                continue;
+            };
+            if tier_relay_names.insert(relay_name.clone()) {
+                tier_proxies.push(Value::Mapping(relay_map.clone()));
+            }
+            let target_server = source_map
+                .get("server")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let clone_name = format!("{target}{}", relay::RELAY_SUFFIX);
+            let group_name = zone.tier_group_name(tier);
+            let mut cloned_map = source_map.clone();
+            cloned_map.insert(key("name"), key(&clone_name));
+            cloned_map.insert(key("dialer-proxy"), key(&relay_name));
+            tier_proxies.push(Value::Mapping(cloned_map));
+            tier_targets.insert(clone_name.clone(), None);
+            tier_meta.insert(clone_name, (target.clone(), target_server, relay_name, group_name, zone));
+            used_zones.insert(zone);
+        }
+
+        if tier_targets.is_empty() {
+            break;
+        }
+
+        if tier > 0 {
+            let tier_pools: Vec<RelayPool> = [
+                RelayZone::EastAsia,
+                RelayZone::Europe,
+                RelayZone::NorthAmerica,
+                RelayZone::Global,
+            ]
+            .into_iter()
+            .filter(|zone| used_zones.contains(zone))
+            .filter_map(|zone| {
+                let relays = zone_pools.get(&zone)?;
+                (relays.len() > tier).then(|| RelayPool {
+                    group: zone.tier_group_name(tier),
+                    relays: relays[tier..].to_vec(),
+                })
             })
-        })
-        .collect();
-        if !backup_pools.is_empty() {
-            lock_scan().relay_pools.extend(backup_pools);
+            .collect();
+            if !tier_pools.is_empty() {
+                lock_scan().relay_pools.extend(tier_pools);
+            }
         }
 
-        phase2_runtime.insert(key("proxies"), Value::Sequence(phase2b_proxies));
-        run_mihomo_probe_pass(
-            phase2_runtime,
-            phase2b_targets,
-            timeout,
+        phase2_runtime.insert(key("proxies"), Value::Sequence(tier_proxies));
+        let planned_targets: HashMap<String, String> = tier_meta
+            .iter()
+            .map(|(clone_name, (orig, _, _, _, _))| (clone_name.clone(), orig.clone()))
+            .collect();
+        let meta_arc = Arc::new(tier_meta);
+        let meta_for_skip = meta_arc.clone();
+        let meta_for_done = meta_arc;
+        let breaker = Arc::new(Mutex::new(RelayBreaker::default()));
+        let breaker_for_skip = breaker.clone();
+        let breaker_for_done = breaker.clone();
+
+        let tier_probes = run_mihomo_probe_pass(
+            phase2_runtime.clone(),
+            tier_targets,
+            relay_timeout,
             with_exit_ip,
             relay_speed_limit,
             RELAY_CONCURRENCY,
+            RELAY_PACING,
             false,
+            true,
+            move |clone_name| {
+                let Some((_, _, relay_name, _, _)) = meta_for_skip.get(clone_name) else {
+                    return false;
+                };
+                breaker_for_skip
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_tripped(relay_name)
+            },
             move |probe| {
-                if !probe.candidate {
-                    return;
-                }
-                let mut rescued = probe.clone();
-                rescued.relay = backup_meta
-                    .get(&rescued.node)
-                    .map(|(original_node, via, group)| RelayMeta {
+                if let Some((original_node, target_server, relay_name, group_name, _)) = meta_for_done.get(&probe.node)
+                {
+                    breaker_for_done
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .record(relay_name, target_server, probe);
+                    if !probe.candidate {
+                        return;
+                    }
+                    let mut rescued = probe.clone();
+                    rescued.relay = Some(RelayMeta {
                         original_node: original_node.clone(),
-                        via: via.clone(),
-                        group: group.clone(),
+                        via: relay_name.clone(),
+                        group: group_name.clone(),
                     });
-                let mut state = lock_scan();
-                if !state.nodes.contains(&rescued.node) {
-                    state.nodes.push(rescued.node.clone());
-                }
-                if let Some(existing) = state.probes.iter_mut().find(|item| item.node == rescued.node) {
-                    *existing = rescued;
-                } else {
-                    state.probes.push(rescued);
+                    let mut state = lock_scan();
+                    if !state.nodes.contains(&rescued.node) {
+                        state.nodes.push(rescued.node.clone());
+                    }
+                    if let Some(existing) = state.probes.iter_mut().find(|item| item.node == rescued.node) {
+                        *existing = rescued;
+                    } else {
+                        state.probes.push(rescued);
+                    }
                 }
             },
         )
         .await?;
+
+        let mut probed_clones = HashSet::new();
+        let mut next_remaining = Vec::new();
+        let mut rescued_count = 0usize;
+        let mut timeout_count = 0usize;
+        let mut net_err_count = 0usize;
+        let mut blocked_count = 0usize;
+
+        for probe in &tier_probes {
+            probed_clones.insert(probe.node.as_str());
+            if probe.candidate {
+                rescued_count += 1;
+                continue;
+            }
+            let g_status = probe.google.as_ref().map(|o| o.status);
+            let gh_status = probe.github.as_ref().map(|o| o.status);
+            if matches!(g_status, Some(ProbeStatus::Timeout)) || matches!(gh_status, Some(ProbeStatus::Timeout)) {
+                timeout_count += 1;
+            } else if is_transport_failure(probe.google.as_ref()) || is_transport_failure(probe.github.as_ref()) {
+                net_err_count += 1;
+            } else {
+                blocked_count += 1;
+            }
+            if (is_transport_failure(probe.google.as_ref()) || is_transport_failure(probe.github.as_ref()))
+                && let Some(orig) = planned_targets.get(&probe.node)
+            {
+                next_remaining.push(orig.clone());
+            }
+        }
+
+        let mut skipped_count = 0usize;
+        for (clone_name, orig) in &planned_targets {
+            if !probed_clones.contains(clone_name.as_str()) {
+                skipped_count += 1;
+                next_remaining.push(orig.clone());
+            }
+        }
+        next_remaining.sort();
+        next_remaining.dedup();
+
+        let tripped = breaker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tripped_names();
+        logging!(
+            info,
+            Type::Network,
+            "nodecheck relay tier {}: attempted={}, skipped={}, rescued={}, timeout={}, network_or_tls={}, blocked_or_other={}, timeout_ms={}, tripped={:?}",
+            tier,
+            tier_probes.len(),
+            skipped_count,
+            rescued_count,
+            timeout_count,
+            net_err_count,
+            blocked_count,
+            relay_timeout.as_millis(),
+            tripped
+        );
+
+        remaining_targets = next_remaining;
     }
 
     Ok(())
@@ -949,6 +1073,16 @@ proxy-groups:
         )));
         assert!(!is_relay_eligible(&make_probe(
             false,
+            ProbeStatus::Blocked,
+            ProbeStatus::Blocked
+        )));
+        assert!(!is_relay_eligible(&make_probe(
+            false,
+            ProbeStatus::CaptchaOrRateLimit,
+            ProbeStatus::Blocked
+        )));
+        assert!(!is_relay_eligible(&make_probe(
+            false,
             ProbeStatus::Timeout,
             ProbeStatus::GithubOk
         )));
@@ -971,14 +1105,14 @@ proxy-groups:
 
     #[test]
     fn relay_latency_ms_uses_dual_headers_and_body_time_when_speed_is_off() {
-        let make_outcome = |status: ProbeStatus, header_ms: u64, total_ms: u64| Outcome {
+        let make_outcome = |status: ProbeStatus, header_ms: u64, total_ms: u64, sample_bytes: usize| Outcome {
             status,
             reason: status.reason().to_owned(),
             http_code: Some(200),
             final_url: String::new(),
             header_ms: Some(header_ms),
             total_ms,
-            sample_bytes: 0,
+            sample_bytes,
             chain: Vec::new(),
             observed_hk_domain: false,
             observed_cn_domain: false,
@@ -987,8 +1121,8 @@ proxy-groups:
         let no_speed = NodeProbe {
             node: "n".into(),
             candidate: true,
-            google: Some(make_outcome(ProbeStatus::GoogleOk, 100, 300)),
-            github: Some(make_outcome(ProbeStatus::GithubOk, 200, 600)),
+            google: Some(make_outcome(ProbeStatus::GoogleOk, 100, 300, 32768)),
+            github: Some(make_outcome(ProbeStatus::GithubOk, 200, 600, 32768)),
             exit_ip: None,
             speed: None,
             relay: None,
@@ -997,10 +1131,79 @@ proxy-groups:
         // avg header = (100 + 200)/2 = 150; avg body = (200 + 400)/2 = 300; half = 150 => 300
         assert_eq!(relay_latency_ms(&no_speed), 300);
 
+        let tiny_error_body = NodeProbe {
+            google: Some(make_outcome(ProbeStatus::CaptchaOrRateLimit, 100, 110, 1024)),
+            github: Some(make_outcome(ProbeStatus::GithubOk, 200, 600, 32768)),
+            ..no_speed.clone()
+        };
+        // avg header = 150; only GitHub body (400ms) counts; half = 200 => 350
+        assert_eq!(relay_latency_ms(&tiny_error_body), 350);
+
         let with_speed = NodeProbe {
             speed: Some(clash_verge_nodecheck::SpeedResult::default()),
             ..no_speed
         };
         assert_eq!(relay_latency_ms(&with_speed), 150);
+    }
+
+    #[test]
+    fn relay_probe_timeout_relaxes_dual_hop_within_bounds() {
+        assert_eq!(relay_probe_timeout(Duration::from_secs(4)), Duration::from_secs(10));
+        assert_eq!(relay_probe_timeout(Duration::from_secs(5)), Duration::from_secs(10));
+        assert_eq!(relay_probe_timeout(Duration::from_secs(8)), Duration::from_secs(16));
+        assert_eq!(relay_probe_timeout(Duration::from_secs(15)), Duration::from_secs(20));
+    }
+
+    #[test]
+    fn relay_breaker_trips_only_when_no_target_is_reachable() {
+        let make_probe = |status: ProbeStatus| NodeProbe {
+            node: "target [中转]".into(),
+            candidate: status == ProbeStatus::GoogleOk,
+            google: Some(Outcome {
+                status,
+                reason: status.reason().to_owned(),
+                http_code: None,
+                final_url: String::new(),
+                header_ms: None,
+                total_ms: 1000,
+                sample_bytes: 0,
+                chain: Vec::new(),
+                observed_hk_domain: false,
+                observed_cn_domain: false,
+                error: None,
+            }),
+            github: Some(Outcome {
+                status,
+                reason: status.reason().to_owned(),
+                http_code: None,
+                final_url: String::new(),
+                header_ms: None,
+                total_ms: 1000,
+                sample_bytes: 0,
+                chain: Vec::new(),
+                observed_hk_domain: false,
+                observed_cn_domain: false,
+                error: None,
+            }),
+            exit_ip: None,
+            speed: None,
+            relay: None,
+            rank_key_ms: None,
+        };
+
+        let mut breaker = RelayBreaker::default();
+        breaker.record("bad-relay", "s1.example.com", &make_probe(ProbeStatus::Timeout));
+        breaker.record("bad-relay", "s2.example.com", &make_probe(ProbeStatus::Timeout));
+        breaker.record("bad-relay", "s3.example.com", &make_probe(ProbeStatus::NetworkError));
+        assert!(!breaker.is_tripped("bad-relay"));
+        breaker.record("bad-relay", "s4.example.com", &make_probe(ProbeStatus::Timeout));
+        assert!(breaker.is_tripped("bad-relay"));
+
+        let mut healthy_breaker = RelayBreaker::default();
+        healthy_breaker.record("good-relay", "s1.example.com", &make_probe(ProbeStatus::GoogleOk));
+        for srv in ["s2.example.com", "s3.example.com", "s4.example.com", "s5.example.com", "s6.example.com"] {
+            healthy_breaker.record("good-relay", srv, &make_probe(ProbeStatus::Timeout));
+        }
+        assert!(!healthy_breaker.is_tripped("good-relay"));
     }
 }

@@ -37,13 +37,25 @@ impl RelayZone {
         }
     }
 
-    pub fn backup_group_name(self) -> String {
-        format!("{}-备", self.group_name())
+    pub fn tier_group_name(self, tier: usize) -> String {
+        match tier {
+            0 => self.group_name().to_owned(),
+            1 => format!("{}-备", self.group_name()),
+            n => format!("{}-备{n}", self.group_name()),
+        }
     }
 }
 
 pub fn is_relay_group(name: &str) -> bool {
-    RELAY_GROUPS.contains(&name) || RELAY_GROUPS.iter().any(|base| name.strip_prefix(base) == Some("-备"))
+    RELAY_GROUPS.contains(&name)
+        || RELAY_GROUPS.iter().any(|base| {
+            name.strip_prefix(base).is_some_and(|rest| {
+                rest == "-备"
+                    || rest
+                        .strip_prefix("-备")
+                        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+            })
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
@@ -585,9 +597,14 @@ proxies:
 
     #[test]
     fn relay_group_names_include_backup_suffix() {
+        assert_eq!(RelayZone::EastAsia.tier_group_name(0), "🔁 中转-亚太");
+        assert_eq!(RelayZone::EastAsia.tier_group_name(1), "🔁 中转-亚太-备");
+        assert_eq!(RelayZone::EastAsia.tier_group_name(2), "🔁 中转-亚太-备2");
         assert!(is_relay_group("🔁 中转-亚太"));
         assert!(is_relay_group("🔁 中转-亚太-备"));
+        assert!(is_relay_group("🔁 中转-亚太-备2"));
         assert!(is_relay_group("🔁 中转-欧洲-备"));
+        assert!(!is_relay_group("🔁 中转-亚太-备x"));
         assert!(!is_relay_group("普通组"));
     }
 }

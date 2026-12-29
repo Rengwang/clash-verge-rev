@@ -618,17 +618,17 @@ pub async fn probe_node(
         return probe_result;
     };
 
-    let (mut google, github, exit_ip) = tokio::join!(
+    let (mut google, github) = tokio::join!(
         probe(&client, Service::Google, timeout),
         probe(&client, Service::GitHub, timeout),
-        async {
-            if with_exit_ip {
-                Some(read_exit_ip(&client, Duration::from_secs(4)).await)
-            } else {
-                None
-            }
-        },
     );
+    let exit_ip = if with_exit_ip
+        && (is_transport_reachable(google.status) || is_transport_reachable(github.status))
+    {
+        Some(read_exit_ip(&client, Duration::from_secs(4)).await)
+    } else {
+        None
+    };
     if google.status == ProbeStatus::HkRedirect
         && domain_is(&host_of(&google.final_url), "google.com.hk")
         && looks_hong_kong(node, exit_ip.as_ref().and_then(|ip| ip.country.as_deref()))
@@ -666,6 +666,55 @@ fn is_transport_reachable(status: ProbeStatus) -> bool {
     )
 }
 
+/// Probe many nodes with a bounded number of concurrent scans, optional per-slot pacing,
+/// and a dynamic skip predicate (used for relay circuit breaking).
+#[allow(clippy::too_many_arguments)]
+pub async fn check_nodes_controlled<F, S>(
+    targets: Vec<(String, u16)>,
+    concurrency: usize,
+    pacing: Duration,
+    timeout: Duration,
+    with_exit_ip: bool,
+    speed_limit: Option<u64>,
+    should_skip: S,
+    on_done: F,
+) -> Vec<NodeProbe>
+where
+    F: Fn(&NodeProbe) + Send + Sync + 'static,
+    S: Fn(&str) -> bool + Send + Sync + 'static,
+{
+    let permits = std::sync::Arc::new(Semaphore::new(concurrency.clamp(1, 32)));
+    let should_skip = std::sync::Arc::new(should_skip);
+    let on_done = std::sync::Arc::new(on_done);
+    let mut tasks = JoinSet::new();
+    let mut results = Vec::with_capacity(targets.len());
+
+    for (node, port) in targets {
+        let permits = permits.clone();
+        let should_skip = should_skip.clone();
+        let on_done = on_done.clone();
+        tasks.spawn(async move {
+            let _permit = permits.acquire_owned().await.expect("semaphore is never closed");
+            if should_skip(&node) {
+                return None;
+            }
+            let probe_result = probe_node(&node, port, timeout, with_exit_ip, speed_limit).await;
+            on_done(&probe_result);
+            if !pacing.is_zero() {
+                tokio::time::sleep(pacing).await;
+            }
+            Some(probe_result)
+        });
+    }
+
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok(Some(probe_result)) = joined {
+            results.push(probe_result);
+        }
+    }
+    results
+}
+
 /// Probe many nodes with a bounded number of concurrent scans, reporting each completion.
 pub async fn check_nodes<F>(
     targets: Vec<(String, u16)>,
@@ -678,28 +727,17 @@ pub async fn check_nodes<F>(
 where
     F: Fn(&NodeProbe) + Send + Sync + 'static,
 {
-    let permits = std::sync::Arc::new(Semaphore::new(concurrency.clamp(1, 32)));
-    let on_done = std::sync::Arc::new(on_done);
-    let mut tasks = JoinSet::new();
-    let mut results = Vec::with_capacity(targets.len());
-
-    for (node, port) in targets {
-        let permits = permits.clone();
-        let on_done = on_done.clone();
-        tasks.spawn(async move {
-            let _permit = permits.acquire_owned().await.expect("semaphore is never closed");
-            let probe_result = probe_node(&node, port, timeout, with_exit_ip, speed_limit).await;
-            on_done(&probe_result);
-            probe_result
-        });
-    }
-
-    while let Some(joined) = tasks.join_next().await {
-        if let Ok(probe_result) = joined {
-            results.push(probe_result);
-        }
-    }
-    results
+    check_nodes_controlled(
+        targets,
+        concurrency,
+        Duration::ZERO,
+        timeout,
+        with_exit_ip,
+        speed_limit,
+        |_| false,
+        on_done,
+    )
+    .await
 }
 
 #[cfg(test)]
