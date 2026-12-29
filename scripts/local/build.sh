@@ -12,11 +12,24 @@ cd "$ROOT"
 
 export PATH="$HOME/.cargo/bin:$PATH"
 
+# Upstream requires pnpm 12.x; shim it via npx when the global pnpm is older.
+PNPM_MAJOR="$(pnpm --version 2>/dev/null | cut -d. -f1 || echo 0)"
+if [ "${PNPM_MAJOR:-0}" -lt 12 ]; then
+  SHIM_DIR="$(mktemp -d)"
+  trap 'rm -rf "$SHIM_DIR"' EXIT
+  cat >"$SHIM_DIR/pnpm" <<'EOF'
+#!/usr/bin/env bash
+exec npx -y pnpm@12.31.0 "$@"
+EOF
+  chmod +x "$SHIM_DIR/pnpm"
+  export PATH="$SHIM_DIR:$PATH"
+fi
+
 if [ ! -d node_modules ]; then
   pnpm install --frozen-lockfile
 fi
 
-node scripts/prebuild.mjs
+node scripts/build/prebuild.mjs
 pnpm tauri build --config src-tauri/tauri.local.conf.json "$@"
 
 echo

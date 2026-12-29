@@ -4,8 +4,8 @@ mod lifecycle;
 mod state;
 
 use anyhow::Result;
-use arc_swap::{ArcSwap, ArcSwapOption};
-use clash_verge_logging::{LogRing, Type, logging, logging_error};
+use arc_swap::ArcSwapOption;
+use clash_verge_logging::{LogRing, Type, logging};
 use std::{
     fmt,
     sync::{
@@ -14,14 +14,23 @@ use std::{
     },
     time::Instant,
 };
-use tauri_plugin_shell::process::CommandChild;
 
 use crate::core::runstate::{RUN_STATE, RealEnv, RunStateStore};
 use crate::singleton;
-#[cfg(target_os = "windows")]
-use std::os::windows::io::OwnedHandle;
 
 pub(crate) static CLASH_LOGGER: LazyLock<Arc<LogRing>> = LazyLock::new(|| Arc::new(LogRing::new()));
+
+/// Only the bundled core is a Tauri sidecar; a downloaded core runs from its own data directory.
+pub(crate) fn core_command(clash_core: &str) -> Result<tauri_plugin_shell::process::Command> {
+    use tauri_plugin_shell::ShellExt as _;
+
+    let shell = crate::core::handle::Handle::app_handle().shell();
+    if clash_core == crate::config::IVerge::BUNDLED_CLASH_CORE {
+        Ok(shell.sidecar(clash_core)?)
+    } else {
+        Ok(shell.command(crate::utils::dirs::clash_core_path(clash_core)?))
+    }
+}
 
 tokio::task_local! {
     static PROFILE_SELECTIONS_PENDING_COMMIT: bool;
@@ -84,51 +93,26 @@ pub enum CoreFailure {
 
 #[derive(Debug)]
 pub struct CoreManager {
-    /// The Run State this manager reports transitions to.
-    ///
-    /// A reference rather than the global directly, so a test can supervise a Core without
-    /// racing every other test for one process-wide Running Mode.
     run_state: &'static RunStateStore<RealEnv>,
-    state: ArcSwap<State>,
+    sidecar: parking_lot::Mutex<state::SidecarSession>,
     last_update: ArcSwapOption<Instant>,
-    #[cfg(target_os = "windows")]
-    job_handle: ArcSwapOption<OwnedHandle>,
     config_update_in_progress: AtomicBool,
     core_readiness_state: AtomicU64,
     startup_error: parking_lot::Mutex<Option<CoreFailure>>,
-    sidecar_exit: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    // 串行化 start/stop/restart 和 sidecar→service 交接。
     // 锁序固定为 config_update_in_progress → lifecycle_lock。
     pub(crate) lifecycle_lock: tokio::sync::Mutex<()>,
-    // sidecar→service 交接 watcher 单实例标志。
-    #[cfg(target_os = "windows")]
-    handoff_watcher_running: AtomicBool,
-}
-
-/// Process-level state owned by `CoreManager`.
-///
-/// Running Mode deliberately does *not* live here — it belongs to `core::runstate`, which
-/// keeps it consistent with Service Health and derives PAC availability from it.
-#[derive(Debug, Default)]
-struct State {
-    child_sidecar: ArcSwapOption<CommandChild>,
 }
 
 impl Default for CoreManager {
     fn default() -> Self {
         Self {
             run_state: &RUN_STATE,
-            state: ArcSwap::new(Arc::new(State::default())),
+            sidecar: parking_lot::Mutex::default(),
             last_update: ArcSwapOption::new(None),
-            #[cfg(target_os = "windows")]
-            job_handle: ArcSwapOption::new(None),
             config_update_in_progress: AtomicBool::new(false),
             core_readiness_state: AtomicU64::new(0),
             startup_error: parking_lot::Mutex::new(None),
-            sidecar_exit: tokio::sync::Mutex::new(None),
             lifecycle_lock: tokio::sync::Mutex::new(()),
-            #[cfg(target_os = "windows")]
-            handoff_watcher_running: AtomicBool::new(false),
         }
     }
 }
@@ -138,7 +122,6 @@ impl CoreManager {
         Self::default()
     }
 
-    /// A manager with its own Run State, for tests that must not disturb the process-wide one.
     #[cfg(test)]
     fn isolated() -> Self {
         Self {
@@ -162,24 +145,10 @@ impl CoreManager {
         self.startup_error.lock().clone()
     }
 
-    pub fn take_child_sidecar(&self) -> Option<CommandChild> {
-        self.state
-            .load()
-            .child_sidecar
-            .swap(None)
-            .and_then(|arc| Arc::try_unwrap(arc).ok())
-    }
-
-    pub fn get_running_sidecar_pid(&self) -> Option<u32> {
-        self.state.load().child_sidecar.load_full().map(|child| child.pid())
-    }
-
     pub fn get_last_update(&self) -> Option<Arc<Instant>> {
         self.last_update.load_full()
     }
 
-    /// The Core is now running in `mode`.
-    ///
     /// Run State derives PAC availability and the outward mode mirror from this; callers must
     /// not set those alongside.
     pub fn core_started(&self, mode: RunningMode) {
@@ -192,8 +161,6 @@ impl CoreManager {
         *startup_error = None;
     }
 
-    /// The Core is no longer running, for any reason.
-    ///
     /// Core readiness is invalidated here rather than inside Run State because readiness
     /// belongs to the process this manager supervises.
     pub fn core_stopped(&self) {
@@ -205,22 +172,14 @@ impl CoreManager {
         self.run_state.core_stopped();
     }
 
-    /// A start attempt is under way and the Core is not serving yet.
-    ///
     /// Must be paired with [`Self::core_start_settled`] on every path out, including the ones
     /// where the start never happened.
     pub fn core_starting(&self) {
         self.run_state.core_starting();
     }
 
-    /// The start attempt is over: PAC goes back to following the Running Mode.
     pub fn core_start_settled(&self) {
         self.run_state.core_start_settled();
-    }
-
-    pub fn set_running_child_sidecar(&self, child: CommandChild) {
-        let state = self.state.load();
-        state.child_sidecar.store(Some(Arc::new(child)));
     }
 
     fn mark_core_ready(&self) -> u64 {
@@ -257,27 +216,14 @@ impl CoreManager {
         self.last_update.store(Some(Arc::new(time)));
     }
 
-    /// Replaces the Windows Job Object handle owned by the core manager
-    ///
-    /// Passing `None` drops the current handle, which closes the Job Object
-    /// and terminates its assigned processes due to `KILL_ON_JOB_CLOSE`.
-    ///
-    /// This method is currently only used on Windows.
-    #[cfg(target_os = "windows")]
-    fn set_job_handle(&self, handle: Option<OwnedHandle>) {
-        self.job_handle.store(handle.map(Arc::new));
-    }
-
     pub(crate) fn try_start_config_update(&self) -> bool {
         !self.config_update_in_progress.swap(true, Ordering::AcqRel)
     }
 
     pub(crate) fn finish_config_update(&self) {
         self.config_update_in_progress.store(false, Ordering::Release);
-        // Spawned because the caller may still hold the config write lock this waits for.
-        crate::process::AsyncHandler::spawn(|| async {
-            logging_error!(Type::Config, crate::config::Config::sync_dns_override().await);
-        });
+        // The caller may still hold the config write lock that synchronization needs.
+        crate::config::Config::request_dns_override_sync();
     }
 
     #[tracing::instrument(skip_all, level = "info", fields(retries = 0))]
@@ -288,7 +234,7 @@ impl CoreManager {
             anyhow::bail!("core startup blocked after mixed proxy port fallback failure: {reason}");
         }
 
-        use crate::utils::retry::{RetryError, RetryPolicy, retry};
+        use clash_verge_task::retry::{RetryError, RetryPolicy, retry};
         retry(
             RetryPolicy::fixed(
                 std::num::NonZeroUsize::MIN.saturating_add(MAX_PORT_FALLBACK_RETRIES),

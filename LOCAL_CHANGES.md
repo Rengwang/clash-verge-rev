@@ -41,11 +41,12 @@ Google 引用美国、台湾、新加坡、日本、香港及多国；Claude 仅
 | `src/pages/_navigation-meta.ts` | 将 `nodecheck` 放在订阅下方 |
 | `src/pages/_navigation.tsx` | 加图标与页面引用 |
 | `src/services/cmds.ts` | 封装体检命令 |
-| `src-tauri/src/enhance/mod.rs` | 扩展脚本执行完后合成体检组 |
+| `crates/clash-verge-config-render/src/lib.rs` | 导出 `cleanup_proxy_groups` 为 `pub fn` 供体检叠加复用 |
+| `src-tauri/src/enhance/mod.rs` | `render_runtime_config` 在渲染/链式代理/Tailscale 之后合成体检组，并重导出 `cleanup_proxy_groups` |
 | `src-tauri/src/cmd/save_profile.rs` | 复用扩展编辑的校验、回滚和运行配置应用流程 |
 
 `src/services/bindings.ts` 与 `src/types/generated/i18n-*.ts` 都是生成文件：
-冲突时**不要手工合并**，直接 `pnpm gen:contract && pnpm i18n:types` 重新生成即可。
+冲突时**不要手工合并**，直接 `node scripts/contract/generate.mjs && pnpm i18n:types` 重新生成即可。
 
 ## 跟进上游
 

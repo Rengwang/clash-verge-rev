@@ -1,7 +1,6 @@
 import './assets/styles/index.scss'
 
 import { ResizeObserver } from '@juggle/resize-observer'
-import { ComposeContextProvider } from 'foxact/compose-context-provider'
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import { RouterProvider } from 'react-router'
@@ -38,26 +37,24 @@ if (!container) {
 disableWebViewShortcuts()
 
 const initializeApp = (initialThemeMode: 'light' | 'dark') => {
-  const contexts = [
-    <ThemeModeProvider key="theme" initialState={initialThemeMode} />,
-    <AppStoreProvider key="app-store" />,
-    <UpdateStateProvider key="update" />,
-  ]
-
   const root = createRoot(container)
   root.render(
     <React.StrictMode>
-      <ComposeContextProvider contexts={contexts}>
-        <BaseErrorBoundary>
-          <SWRConfig value={swrConfig}>
-            <WindowProvider>
-              <AppDataProvider>
-                <RouterProvider router={router} />
-              </AppDataProvider>
-            </WindowProvider>
-          </SWRConfig>
-        </BaseErrorBoundary>
-      </ComposeContextProvider>
+      <ThemeModeProvider initialState={initialThemeMode}>
+        <AppStoreProvider>
+          <UpdateStateProvider>
+            <BaseErrorBoundary>
+              <SWRConfig value={swrConfig}>
+                <WindowProvider>
+                  <AppDataProvider>
+                    <RouterProvider router={router} />
+                  </AppDataProvider>
+                </WindowProvider>
+              </SWRConfig>
+            </BaseErrorBoundary>
+          </UpdateStateProvider>
+        </AppStoreProvider>
+      </ThemeModeProvider>
     </React.StrictMode>,
   )
 }
@@ -87,7 +84,6 @@ bootstrap().catch((error) => {
     })
 })
 
-// Error handling
 window.addEventListener('error', (event) => {
   console.error('[main.tsx] Global error:', event.error)
 })
@@ -96,14 +92,10 @@ window.addEventListener('unhandledrejection', (event) => {
   console.error('[main.tsx] Unhandled promise rejection:', event.reason)
 })
 
-// Page close/refresh events
 window.addEventListener('beforeunload', () => {
-  // Clean up all WebSocket instances to prevent memory leaks
-  MihomoWebSocket.cleanupAll()
+  MihomoWebSocket.cleanupAll().catch(console.warn)
 })
 
-// Page loaded event
 window.addEventListener('DOMContentLoaded', () => {
-  // Clean up all WebSocket instances to prevent memory leaks
-  MihomoWebSocket.cleanupAll()
+  MihomoWebSocket.cleanupAll().catch(console.warn)
 })

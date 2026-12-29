@@ -10,10 +10,12 @@ mod listener;
 mod nodecheck;
 mod profile;
 mod proxy;
+mod proxy_chain;
+pub(crate) mod proxy_view;
+mod subscription;
 mod tun;
 mod window;
 
-// Re-export all functions from modules
 pub use backup::*;
 pub use clash::*;
 pub use config::*;
@@ -24,5 +26,7 @@ pub use listener::*;
 pub use nodecheck::*;
 pub use profile::*;
 pub use proxy::*;
+pub use proxy_chain::*;
+pub use subscription::update_profile;
 pub use tun::*;
 pub use window::*;

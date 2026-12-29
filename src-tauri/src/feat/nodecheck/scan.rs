@@ -18,7 +18,7 @@ use super::relay::{self, RelayCandidate, RelayPool, RelayZone};
 use super::{METADATA, exact_name, key};
 use crate::config::{Config, profiles::PROFILE_WRITE_LOCK};
 use crate::core::handle::Handle;
-use crate::utils::{dirs, yaml_emitter};
+use crate::utils::dirs;
 
 const CONCURRENCY: usize = 8;
 const START_TIMEOUT: Duration = Duration::from_secs(35);
@@ -414,7 +414,7 @@ where
     if should_stage_providers {
         stage_providers(&mut config, &root, scratch.path()).await?;
     }
-    for asset in crate::core::runtime_bundle::GEO_ASSETS {
+    for asset in clash_verge_runtime_bundle::GEO_ASSETS {
         if fs::try_exists(root.join(asset)).await? {
             fs::copy(root.join(asset), scratch.path().join(asset)).await?;
         }
@@ -427,7 +427,11 @@ where
     }
 
     let file = scratch.path().join("config.yaml");
-    fs::write(&file, yaml_emitter::to_mihomo_config_string(&config)?).await?;
+    fs::write(
+        &file,
+        clash_verge_config_render::mihomo_yaml::serialize_for_export(&config)?,
+    )
+    .await?;
     let executable = Config::verge().await.latest_arc().get_valid_clash_core();
     let standard: std::process::Command = Handle::app_handle().shell().sidecar(executable.as_str())?.into();
     let mut core = Command::from(standard)

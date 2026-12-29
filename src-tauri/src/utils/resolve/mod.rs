@@ -12,7 +12,7 @@ use crate::{
         service::{SERVICE_MANAGER, ServiceManager},
         tray::Tray,
     },
-    core::{auto_backup::AutoBackupManager, lightweight::auto_lightweight_boot},
+    core::{auto_backup, lightweight::auto_lightweight_boot},
     feat,
     process::AsyncHandler,
     utils::{init, server, window_manager::WindowManager},
@@ -72,7 +72,6 @@ async fn resolve_setup() {
     }
     Config::verify_config_initialization().await;
 
-    // Live before the core starts, so a service appearing mid-start is not missed.
     #[cfg(target_os = "macos")]
     crate::core::network_watch::start();
 
@@ -114,7 +113,7 @@ fn watch_linux_theme_changed() {
                 let theme = match mode {
                     dark_light::Mode::Light => tauri::Theme::Light,
                     dark_light::Mode::Dark => tauri::Theme::Dark,
-                    dark_light::Mode::Unspecified => tauri::Theme::Light, // fallback to light
+                    dark_light::Mode::Unspecified => tauri::Theme::Light,
                 };
                 notification::NotificationSystem::send_event(
                     Handle::app_handle().clone(),
@@ -150,7 +149,7 @@ async fn init_auto_lightweight_boot() {
 }
 
 async fn init_auto_backup() {
-    logging_error!(Type::Setup, AutoBackupManager::global().init().await);
+    auto_backup::init().await;
 }
 
 fn init_silent_updater() {

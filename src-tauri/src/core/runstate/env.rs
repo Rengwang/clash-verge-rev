@@ -1,11 +1,8 @@
-//! Adapters between Run State and the real or scripted machine it observes.
-
 use anyhow::{Context as _, Result};
 
 use super::health::{PendingAction, RunState};
 use super::probe::ServiceVersionReply;
 
-/// Everything Run State needs from outside itself.
 pub trait RunStateEnv: Send + Sync + 'static {
     fn probe_service_version(&self) -> impl Future<Output = Result<ServiceVersionReply>> + Send;
 
@@ -14,7 +11,6 @@ pub trait RunStateEnv: Send + Sync + 'static {
 
     fn is_elevated(&self) -> bool;
 
-    /// Keeps the PAC endpoint derived from Running Mode.
     fn set_pac_available(&self, available: bool);
 
     fn publish(&self, state: &RunState);
@@ -27,7 +23,6 @@ pub struct RealEnv;
 
 impl RunStateEnv for RealEnv {
     async fn probe_service_version(&self) -> Result<ServiceVersionReply> {
-        // The IPC client would otherwise back off for about two minutes before failing.
         #[cfg(windows)]
         if let Some(reason) = tokio::task::spawn_blocking(crate::core::service::service_stop_reason)
             .await
@@ -93,9 +88,7 @@ impl RunStateEnv for RealEnv {
 
     fn publish(&self, state: &RunState) {
         // Reconciliation must run before the app handle exists and must not block this transition.
-        crate::process::AsyncHandler::spawn(|| async {
-            crate::feat::reconcile_tun_availability().await;
-        });
+        crate::feat::request_tun_reconciliation();
 
         let Some(app_handle) = crate::APP_HANDLE.get() else {
             return;
@@ -121,7 +114,6 @@ mod fake {
     use super::{PendingAction, RunState, RunStateEnv, ServiceVersionReply};
     use crate::core::manager::RunningMode;
 
-    /// A fail-closed scripted machine that records outbound effects.
     #[derive(Debug)]
     pub struct FakeEnv {
         version_replies: Mutex<Vec<Result<ServiceVersionReply, String>>>,
