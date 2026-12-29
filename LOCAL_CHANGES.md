@@ -80,4 +80,5 @@ bash scripts/local/build.sh
 - 空地区组使用 Mihomo 的 REJECT 兜底。纯净和 Claude 仍保留完整的五个地区组。
 - 本地构建固定服务 IPC 2.7.7，与这台 Mac 上现有守护进程匹配。
 - 本地构建关闭官方 updater 产物，更新地址配置在 `tauri.local.conf.json`。
-  macOS 应用包用于本机安装，采用临时签名。
+  macOS 应用包用于本机安装，采用临时签名。`scripts/local/build.sh` 会在每次编译前自动将上一版产物备份到
+  `../rollback/previous-build/`，防止新产物异常时无法回退。

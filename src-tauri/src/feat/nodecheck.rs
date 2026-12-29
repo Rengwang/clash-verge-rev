@@ -454,7 +454,10 @@ fn rewrite_dangling_rule_targets(config: &mut Mapping, valid_targets: &HashSet<S
         let Some(text) = rule.as_str() else {
             continue;
         };
-        if text.len() >= 9 && text[..9].eq_ignore_ascii_case("SUB-RULE,") {
+        if text
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("SUB-RULE,"))
+        {
             continue;
         }
         let mut prefix = text;
@@ -770,6 +773,41 @@ rules:
         assert!(kept_rules.contains(&"DOMAIN-SUFFIX,tiktok.com,TikTok"));
         assert!(kept_rules.contains(&"MATCH,NCloud"));
         Ok(())
+    }
+
+    #[test]
+    fn rewrite_dangling_rule_targets_handles_unicode_matchers_and_sub_rules() {
+        let mut config: Mapping = serde_yaml_ng::from_str(
+            r#"
+rules:
+  - "MATCH,🌟 纯净节点"
+  - "SUB-RULE,(NETWORK,tcp),RemovedGroup"
+  - "DOMAIN-SUFFIX,example.com,NCloud"
+  - "IP-CIDR,1.2.3.4/32,NCloud,no-resolve,src"
+  - "MATCH,NCloud"
+"#,
+        )
+        .unwrap();
+        let valid_targets = HashSet::from([GROUP_PURE.to_owned()]);
+
+        rewrite_dangling_rule_targets(&mut config, &valid_targets, GROUP_PURE);
+
+        let rules: Vec<&str> = config["rules"]
+            .as_sequence()
+            .unwrap_or_else(|| panic!("missing rules"))
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                "MATCH,🌟 纯净节点",
+                "SUB-RULE,(NETWORK,tcp),RemovedGroup",
+                "DOMAIN-SUFFIX,example.com,🌟 纯净节点",
+                "IP-CIDR,1.2.3.4/32,🌟 纯净节点,no-resolve,src",
+                "MATCH,🌟 纯净节点",
+            ]
+        );
     }
 
     #[test]

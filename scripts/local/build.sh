@@ -29,6 +29,22 @@ if [ ! -d node_modules ]; then
   pnpm install --frozen-lockfile
 fi
 
+BACKUP_DIR="$(cd "$ROOT/.." && pwd)/rollback/previous-build"
+APP_BUNDLE="$ROOT/target/release/bundle/macos/Clash Verge.app"
+DMG_DIR="$ROOT/target/release/bundle/dmg"
+if [ -d "$APP_BUNDLE" ]; then
+  echo "Backing up previous build to $BACKUP_DIR ..."
+  rm -rf "$BACKUP_DIR"
+  mkdir -p "$BACKUP_DIR"
+  ditto "$APP_BUNDLE" "$BACKUP_DIR/Clash Verge.app"
+  if [ -d "$DMG_DIR" ]; then
+    for dmg in "$DMG_DIR"/*.dmg; do
+      [ -f "$dmg" ] && cp -f "$dmg" "$BACKUP_DIR/"
+    done
+  fi
+  echo "Previous build backed up."
+fi
+
 node scripts/build/prebuild.mjs
 pnpm tauri build --config src-tauri/tauri.local.conf.json "$@"
 
